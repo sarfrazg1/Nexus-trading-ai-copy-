@@ -1390,7 +1390,6 @@ class FuturesScannerRepository(
     private fun saveCentralSignalStateToStorage() {
         try {
             prefs?.edit()
-                ?.putString(KEY_ACTIVE_SIGNAL_STATE, signalStateManager.exportStateJson())
                 ?.putString(KEY_CENTRAL_DEDUP_STATE, centralAuthority.exportDedupStateJson())
                 ?.apply()
         } catch (_: Exception) {
@@ -1399,11 +1398,38 @@ class FuturesScannerRepository(
 
     private fun loadCentralSignalStateFromStorage() {
         try {
-            prefs?.getString(KEY_ACTIVE_SIGNAL_STATE, null)?.let {
-                signalStateManager.restoreStateJson(it)
-            }
             prefs?.getString(KEY_CENTRAL_DEDUP_STATE, null)?.let {
                 centralAuthority.restoreDedupStateJson(it)
+            }
+            centralAuthority.getAllVerdicts().forEach { verdict ->
+                val dir = verdict.approvedDirection ?: return@forEach
+                if (!verdict.state.isApproved || verdict.entryPrice <= 0.0) return@forEach
+                if (signalStateManager.getEntryForSymbol(verdict.symbol) != null) return@forEach
+                signalStateManager.submitCandidate(
+                    symbol = verdict.symbol,
+                    direction = dir,
+                    isConfirmed = verdict.isEntryConfirmed,
+                    entryPrice = verdict.entryPrice,
+                    stopLoss = verdict.stopLoss,
+                    takeProfit1 = verdict.takeProfit1,
+                    takeProfit2 = verdict.takeProfit2,
+                    netRiskReward = verdict.netRiskReward,
+                    qualityScore = verdict.finalQualityScore ?: CentralSignalAuthority.MIN_APPROVAL_SCORE,
+                    dataSourceName = verdict.dataSourceName,
+                    setupReason = verdict.setupTypeLabel.ifBlank { verdict.explanation },
+                    confirmationCandleCloseMs = verdict.confirmationCandleCloseMs,
+                    expiresAtMs = verdict.expiresAtMs,
+                    nowMs = verdict.evaluatedAtMs,
+                    preferredSignalId = verdict.signalId
+                )
+                if (verdict.dedupKey.isNotBlank() && centralAuthority.hasNotifiedDedupKey(verdict.dedupKey)) {
+                    signalStateManager.markNotificationDispatched(
+                        signalId = verdict.signalId,
+                        symbol = verdict.symbol,
+                        direction = dir,
+                        nowMs = verdict.evaluatedAtMs
+                    )
+                }
             }
             syncManagedStateFlows()
         } catch (_: Exception) {
@@ -1625,7 +1651,6 @@ class FuturesScannerRepository(
         private const val KEY_PAPER_ORDERS = "paper_orders_json"
         private const val KEY_DAILY_LEDGER = "daily_risk_ledger_json"
         private const val KEY_TRADE_ALERT_RULES = "trade_alert_rules_json"
-        private const val KEY_ACTIVE_SIGNAL_STATE = "active_signal_state_json"
         private const val KEY_CENTRAL_DEDUP_STATE = "central_dedup_state_json"
         private const val KEY_FORWARD_VALIDATION = "central_forward_validation_json"
 

@@ -184,7 +184,8 @@ class MasterUpgradePart3IntegrationTest {
             nowMs = now
         )
         assertFalse("Silent LONG <-> SHORT flip must be blocked while ACTIVE", flipRes.accepted)
-        assertTrue(flipRes.rejectionReason?.contains("Blocked silent", ignoreCase = true) == true)
+        assertTrue(flipRes.rejectionReason?.contains("Blocked opposite", ignoreCase = true) == true)
+        assertTrue(flipRes.rejectionReason?.contains("still ACTIVE", ignoreCase = true) == true)
         assertEquals(FuturesDirection.LONG, manager.getEntryForSymbol("BTCUSDT")?.direction)
 
         // 4. Cooldown & duplicate notification suppression

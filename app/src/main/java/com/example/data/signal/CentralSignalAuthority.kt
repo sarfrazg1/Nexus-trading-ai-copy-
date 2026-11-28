@@ -585,8 +585,7 @@ class CentralSignalAuthority(
             confirmationCandleCloseMs = closeMs,
             expiresAtMs = expiresAtMs,
             nowMs = nowMs,
-            preferredSignalId = detSignalId,
-            setupSignature = dedupKey
+            preferredSignalId = detSignalId
         )
 
         val alreadyNotifiedSameKey = notifiedDedupKeys.containsKey(dedupKey)
