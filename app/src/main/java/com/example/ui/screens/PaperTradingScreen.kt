@@ -315,7 +315,7 @@ private fun PaperTerminalTab(
             selectedPair = prefill.symbol
             side = prefill.side
             orderType = prefill.suggestedOrderType
-            leverage = prefill.leverage.coerceIn(1, 20)
+            leverage = prefill.leverage.coerceIn(1, 5)
             limitPriceText = fmtPricePlain(prefill.entryPrice)
             stopLossText = prefill.stopLoss?.let { fmtPricePlain(it) } ?: ""
             takeProfitText = prefill.takeProfit?.let { fmtPricePlain(it) } ?: ""

@@ -713,6 +713,18 @@ fun NexusTradingApp(
                     )
                 }
 
+                NavigationTab.PERFORMANCE -> {
+                    com.example.ui.screens.PerformanceScreen(
+                        trades = uiState.autoPaperTrades,
+                        isRefreshingTrades = uiState.isRefreshingAutoTrades,
+                        exactBacktestReport = uiState.exactBacktestReport,
+                        isRunningExactBacktest = uiState.isRunningExactBacktest,
+                        exactBacktestProgress = uiState.exactBacktestProgress,
+                        onRefreshTrades = { viewModel.refreshAutoPaperTrades() },
+                        onRun12MonthBacktest = { viewModel.run12MonthExactBacktest() }
+                    )
+                }
+
                 NavigationTab.SETTINGS -> {
                     val settingsState = com.example.data.settings.AppSettingsState(
                         themeMode = uiState.themeMode,

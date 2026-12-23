@@ -313,6 +313,15 @@ class BinanceFuturesScannerTest {
             leverage = 3,
             fundingRatePercent = 0.01
         )
+        val calc1x = engine.calculateFuturesTargets(
+            direction = FuturesDirection.LONG,
+            entryPrice = entry,
+            structuralStopLoss = stopLoss,
+            atr15m = atr15m,
+            atr1h = atr1h,
+            leverage = 1,
+            fundingRatePercent = 0.01
+        )
         val calc5x = engine.calculateFuturesTargets(
             direction = FuturesDirection.LONG,
             entryPrice = entry,
@@ -332,26 +341,27 @@ class BinanceFuturesScannerTest {
             fundingRatePercent = 0.01
         )
 
-        assertTrue(calc3x.isViable && calc5x.isViable && calc10x.isViable)
+        assertTrue(calc1x.isViable && calc3x.isViable && calc5x.isViable)
+        assertFalse("10x must be rejected under 5x max leverage cap", calc10x.isViable)
         // Lower leverage requires a larger price move to reach +10% net margin ROI
+        assertTrue(
+            "1x TP1 (${calc1x.takeProfit1}) must be farther than 3x TP1 (${calc3x.takeProfit1})",
+            calc1x.takeProfit1 > calc3x.takeProfit1
+        )
         assertTrue(
             "3x TP1 (${calc3x.takeProfit1}) must be farther than 5x TP1 (${calc5x.takeProfit1})",
             calc3x.takeProfit1 > calc5x.takeProfit1
         )
-        assertTrue(
-            "5x TP1 (${calc5x.takeProfit1}) must be farther than 10x TP1 (${calc10x.takeProfit1})",
-            calc5x.takeProfit1 > calc10x.takeProfit1
-        )
+        assertEquals(10.0, calc1x.tp1NetRoiPercent, 0.05)
         assertEquals(10.0, calc3x.tp1NetRoiPercent, 0.05)
         assertEquals(10.0, calc5x.tp1NetRoiPercent, 0.05)
-        assertEquals(10.0, calc10x.tp1NetRoiPercent, 0.05)
     }
 
     @Test
     fun testUnsafeStopLossNearLiquidationRejectedWithoutIncreasingOrBypassingLeverage() {
         val entry = 100.0
-        val unsafeStopLoss = 93.5 // -6.5% SL on 10x (~9.4% liq -> -65% margin loss, too close to liq)
-        val calc = engine.calculateFuturesTargets(
+        val unsafeStopLoss = 93.5
+        val calc10x = engine.calculateFuturesTargets(
             direction = FuturesDirection.LONG,
             entryPrice = entry,
             structuralStopLoss = unsafeStopLoss,
@@ -359,8 +369,12 @@ class BinanceFuturesScannerTest {
             leverage = 10
         )
 
-        assertFalse("Unsafe SL near liquidation must reject trade", calc.isViable)
-        assertTrue(calc.rejectionReason.orEmpty().contains("liquidation", ignoreCase = true))
+        assertFalse("Leverage above 5x cap must be rejected", calc10x.isViable)
+        assertTrue(
+            "Expected rejection mentioning invalid leverage input, got: ${calc10x.rejectionReason}",
+            calc10x.rejectionReason.orEmpty().contains("lev=10", ignoreCase = true) ||
+                calc10x.rejectionReason.orEmpty().contains("Invalid Futures calculation inputs", ignoreCase = true)
+        )
     }
 
     @Test

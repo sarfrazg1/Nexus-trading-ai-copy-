@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
@@ -66,6 +67,7 @@ fun BottomNavBar(
         TabItem(NavigationTab.MARKETS, NexusLocalization.tabMarkets(languageMode), Icons.Default.ShowChart),
         TabItem(NavigationTab.AI_SIGNALS, NexusLocalization.tabSignals(languageMode), Icons.Default.Bolt),
         TabItem(NavigationTab.PAPER_TRADING, NexusLocalization.tabPaperTrading(languageMode), Icons.Default.AccountBalanceWallet),
+        TabItem(NavigationTab.PERFORMANCE, "Perf", Icons.Default.Analytics),
         TabItem(NavigationTab.NEXUS_AI, NexusLocalization.tabNexusAi(languageMode), Icons.Default.AutoAwesome),
         TabItem(NavigationTab.LEARNING, NexusLocalization.tabAcademy(languageMode), Icons.Default.School),
         TabItem(NavigationTab.SCANNER, NexusLocalization.tabScanner(languageMode), Icons.Default.FilterAlt),

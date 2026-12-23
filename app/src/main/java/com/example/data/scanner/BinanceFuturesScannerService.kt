@@ -40,6 +40,7 @@ class BinanceFuturesScannerService : Service() {
     private val apiClient = BinanceFuturesApiClient()
     private var scanLoopJob: Job? = null
     private var priceCollectorJob: Job? = null
+    private var lastAutoTradeRefreshMs: Long = 0L
 
     companion object {
         private const val TAG = "FuturesScannerService"
@@ -147,16 +148,32 @@ class BinanceFuturesScannerService : Service() {
                     )
 
                     try {
-                        // Fetch 15M, 1H, 4H, and 5M candles for MTF confluence
-                        val candles15m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M15, limit = 50)
-                        val candles1h = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H1, limit = 50)
-                        val candles4h = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H4, limit = 30)
-                        val candles5m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 30)
+                        // Item 1: Fetch closed-candle history: 15M=200, 1H=300, 4H=150, 5M=30
+                        val raw15m = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.M15,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+                        )
+                        val raw1h = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.H1,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H
+                        )
+                        val raw4h = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.H4,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                        )
+                        val raw5m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 30)
 
-                        val resolvedStatus = apiClient.resolveCandleFetchStatus(pair.symbol, CandleTimeframe.M15, candles15m)
-                        val completed15m = com.example.util.TimeZoneUtils.filterCompletedCandles(candles15m)
+                        val nowScanMs = System.currentTimeMillis()
+                        val resolvedStatus = apiClient.resolveCandleFetchStatus(pair.symbol, CandleTimeframe.M15, raw15m, nowScanMs)
+                        val candles15m = com.example.util.TimeZoneUtils.filterCompletedCandles(raw15m, nowScanMs)
+                        val candles1h = com.example.util.TimeZoneUtils.filterCompletedCandles(raw1h, nowScanMs)
+                        val candles4h = com.example.util.TimeZoneUtils.filterCompletedCandles(raw4h, nowScanMs)
+                        val candles5m = com.example.util.TimeZoneUtils.filterCompletedCandles(raw5m, nowScanMs)
                         val currentPrice = pair.currentPrice.takeIf { it > 0 }
-                            ?: completed15m.lastOrNull()?.close
+                            ?: candles15m.lastOrNull()?.close
                             ?: 0.0
 
                         val fundingSnap = if (currentPrice > 0.0) apiClient.fetchFundingRateSnapshot(pair.symbol) else null
@@ -175,7 +192,8 @@ class BinanceFuturesScannerService : Service() {
                             dataStatus = resolvedStatus.dataStatus,
                             dataSourceName = resolvedStatus.dataSourceName,
                             playSound = repository.scannerState.value.soundAlertsEnabled,
-                            source = "Foreground Scanner Service"
+                            source = "Foreground Scanner Service",
+                            referenceTimeMs = nowScanMs
                         )
                         if (verdict.state.isApproved) {
                             val dirLabel = if (verdict.approvedDirection == FuturesDirection.LONG) "🟢 LONG" else "🔴 SHORT"
@@ -190,6 +208,17 @@ class BinanceFuturesScannerService : Service() {
 
                     // Polite pacing between pairs to respect API weight limit
                     delay(400L)
+                }
+
+                val nowRefreshMs = System.currentTimeMillis()
+                if (nowRefreshMs - lastAutoTradeRefreshMs >= 60_000L) {
+                    lastAutoTradeRefreshMs = nowRefreshMs
+                    try {
+                        com.example.data.journal.AutoPaperTradeRepository.getInstance(applicationContext)
+                            .refreshPendingAndOpenTrades(apiClient, nowRefreshMs)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Auto paper trade refresh skipped: ${e.message}")
+                    }
                 }
 
                 repository.updateScannerStatus(

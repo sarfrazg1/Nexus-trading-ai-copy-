@@ -6,13 +6,14 @@
  * (stored in GitHub Repository Secrets — never in source code or APK).
  *
  * Rules enforced identically to HighRewardOpportunityDetector.kt:
- * - Uses completed candles only (no look-ahead bias)
+ * - Fetches 1h=300, 4h=150, 15m=200 candles and uses completed candles only (no look-ahead bias)
+ * - SMA-seeded EMA; never replaces missing EMA50/EMA200 with current price (returns WAIT)
+ * - Strict trend filter: LONG requires price > 1h EMA50 > 1h EMA200 and price > 4h EMA50; SHORT exact opposite
  * - Never assumes missing/unreliable funding data is zero (WAIT / FUNDING DATA UNAVAILABLE)
+ * - Uses NEAREST meaningful opposing structural TP (never farthest, never moves TP/SL)
  * - Calculates Gross R:R and Net R:R after round-trip fees (0.05%/side), slippage (0.03%/side), and adverse funding
- * - Never widens TP or tightens SL artificially
- * - Sends separate FCM topic alerts:
- *     - Net R:R >= 5.0 -> topic `nexus_high_reward_1_5` ("NEXUS 1:5 HIGH REWARD OPPORTUNITY")
- *     - Net R:R >= 4.0 & < 5.0 -> topic `nexus_qualified_1_4` ("NEXUS QUALIFIED 1:4 OPPORTUNITY")
+ * - Minimum qualifying Net R:R = 2.0 (4.0 and 5.0 kept strictly as priority labels)
+ * - Suggested leverage capped strictly at 5x with liquidation buffer check
  * - Formats all trigger timestamps in Asia/Karachi (PKT)
  * - Deduplicates via deterministic `event_id` persisted in cache
  * - Alert & analysis only — NEVER places trades
@@ -38,6 +39,15 @@ const WATCHLIST = [
 const FEE_PER_SIDE = 0.0005; // 0.05%
 const SLIP_PER_SIDE = 0.0003; // 0.03%
 const FUNDING_INTERVALS = 1.0;
+const MIN_QUALIFYING_NET_RR = 2.0;
+const PRIORITY_1_TO_4_NET_RR = 4.0;
+const HIGHEST_PRIORITY_NET_RR = 5.0;
+const MAX_ALLOWED_LEVERAGE = 5;
+const MAINTENANCE_MARGIN_RATE = 0.005;
+const MAX_LIQUIDATION_SL_RATIO = 0.55;
+const REQUIRED_CANDLES_4H = 150;
+const REQUIRED_CANDLES_1H = 300;
+const REQUIRED_CANDLES_15M = 200;
 const MIN_SL_PCT = 0.25;
 const MAX_SL_PCT = 6.5;
 const MAX_FUNDING_AGE_MS = 10 * 60 * 1000;
@@ -140,9 +150,9 @@ function normalizeOkxCandles(rawRows, tf) {
 async function fetchPairMarketData(symbol) {
   const instId = symbolToOkxInstId(symbol);
   const [c4hRes, c1hRes, c15mRes, fundingRes, tickerRes] = await Promise.all([
-    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("4h")}&limit=30`),
-    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("1h")}&limit=50`),
-    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("15m")}&limit=50`),
+    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("4h")}&limit=${REQUIRED_CANDLES_4H}`),
+    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("1h")}&limit=${REQUIRED_CANDLES_1H}`),
+    fetchOkxJson(`https://www.okx.com/api/v5/market/candles?instId=${instId}&bar=${intervalToOkxBar("15m")}&limit=${REQUIRED_CANDLES_15M}`),
     fetchOkxJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${instId}`),
     fetchOkxJson(`https://www.okx.com/api/v5/market/ticker?instId=${instId}`),
   ]);
@@ -170,13 +180,15 @@ async function fetchPairMarketData(symbol) {
 }
 
 function calcEma(values, period) {
-  if (!values.length) return null;
+  if (!Array.isArray(values) || values.length < period || period <= 0) return null;
+  let smaSum = 0;
+  for (let i = 0; i < period; i++) smaSum += values[i];
+  let ema = smaSum / period;
   const k = 2 / (period + 1);
-  let ema = values[0];
-  for (let i = 1; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
+  for (let i = period; i < values.length; i++) {
+    ema = (values[i] - ema) * k + ema;
   }
-  return ema;
+  return Number.isFinite(ema) ? ema : null;
 }
 
 function calcRsi14(closes) {
@@ -250,12 +262,25 @@ function evaluateHighRewardSetup(symbol, data, nowMs) {
   if (Math.abs(price - latest15m.close) / latest15m.close > 0.15) return null;
 
   const closes1h = completed1h.map((c) => c.close);
+  const closes4h = completed4h.map((c) => c.close);
   const closes15m = completed15m.map((c) => c.close);
-  const ema50_1h = calcEma(closes1h, 50) ?? price;
-  const ema200_1h = calcEma(closes1h, 200) ?? price;
-  const ema50_4h = completed4h.length >= 15 ? calcEma(completed4h.map((c) => c.close), 50) ?? price : ema50_1h;
+
+  // Never substitute current price for missing EMA50/EMA200
+  const ema50_1h = calcEma(closes1h, 50);
+  const ema200_1h = calcEma(closes1h, 200);
+  const ema50_4h = calcEma(closes4h, 50);
+  const missingEmas = [];
+  if (ema50_1h === null) missingEmas.push("1H EMA50");
+  if (ema200_1h === null) missingEmas.push("1H EMA200");
+  if (ema50_4h === null) missingEmas.push("4H EMA50");
+  if (missingEmas.length) {
+    console.log(`[${symbol}] WAIT: Missing required trend indicator(s): ${missingEmas.join(", ")} (need more closed candles)`);
+    return null;
+  }
+
   const rsi15m = calcRsi14(closes15m);
   const atr15m = Math.max(calcAtr14(completed15m), price * 0.002);
+  const atrPct15m = (atr15m / price) * 100;
   const atr1h = Math.max(calcAtr14(completed1h), atr15m);
   const atr4h = completed4h.length >= 15 ? Math.max(calcAtr14(completed4h), atr1h) : atr1h * 2.2;
 
@@ -269,13 +294,17 @@ function evaluateHighRewardSetup(symbol, data, nowMs) {
   const candidates = [];
   for (const dir of ["LONG", "SHORT"]) {
     const isLong = dir === "LONG";
-    let conf = 0;
 
-    const htfAligned = isLong
-      ? price >= ema50_1h && (ema50_1h >= ema200_1h || price >= ema50_4h)
-      : price <= ema50_1h && (ema50_1h <= ema200_1h || price <= ema50_4h);
-    if (htfAligned) conf += 25;
+    // Strict trend alignment gate matching Kotlin HighRewardOpportunityDetector
+    const trendAligned = isLong
+      ? price > ema50_1h && ema50_1h > ema200_1h && price > ema50_4h
+      : price < ema50_1h && ema50_1h < ema200_1h && price < ema50_4h;
+    if (!trendAligned) {
+      console.log(`[${symbol}] WAIT (${dir}): Strict trend filter not aligned.`);
+      continue;
+    }
 
+    let conf = 25;
     const lastSwingHigh = swings15m.highs[swings15m.highs.length - 1];
     const lastSwingLow = swings15m.lows[swings15m.lows.length - 1];
     const structureBreak = isLong
@@ -306,17 +335,27 @@ function evaluateHighRewardSetup(symbol, data, nowMs) {
     const slPct = (slDist / price) * 100;
     if (slPct < MIN_SL_PCT || slPct > MAX_SL_PCT) continue;
 
+    // Leverage capped at 5x with liquidation buffer check
+    const volatilitySafeLev = atrPct15m > 4.0 ? 2 : atrPct15m > 2.5 ? 3 : 5;
+    const leverageAssumed = Math.min(MAX_ALLOWED_LEVERAGE, volatilitySafeLev);
+    const maxLiqMoveFrac = 1 / leverageAssumed - MAINTENANCE_MARGIN_RATE - 0.001;
+    const liqDistancePct = Math.max(1.0, maxLiqMoveFrac * 100);
+    if (slPct > liqDistancePct * MAX_LIQUIDATION_SL_RATIO) continue;
+
+    // NEAREST meaningful opposing structural level (never farthest, never adjusted)
+    const minMeaningfulMove = Math.max(atr15m * 0.5, price * 0.0025);
     const maxReach = Math.min(Math.max(atr4h * 3.5, atr1h * 6.0, atr15m * 14.0), price * 0.25);
-    const tpPool = [
-      ...swings4h.highs,
-      ...swings4h.lows,
-      ...swings1h.highs,
-      ...swings1h.lows,
-      isLong ? Math.max(...completed15m.map((c) => c.high)) : Math.min(...completed15m.map((c) => c.low)),
-    ].filter((lvl) => (isLong ? lvl > price && lvl - price <= maxReach : lvl > 0 && lvl < price && price - lvl <= maxReach));
+    const rawPool = isLong
+      ? [...swings4h.highs, ...swings1h.highs, Math.max(...completed15m.map((c) => c.high))]
+      : [...swings4h.lows, ...swings1h.lows, Math.min(...completed15m.map((c) => c.low))];
+    const tpPool = rawPool.filter((lvl) => {
+      if (!Number.isFinite(lvl) || lvl <= 0) return false;
+      const dist = isLong ? lvl - price : price - lvl;
+      return dist >= minMeaningfulMove && dist <= maxReach;
+    });
 
     if (!tpPool.length) continue;
-    const tp = isLong ? Math.max(...tpPool) : Math.min(...tpPool);
+    const tp = isLong ? Math.min(...tpPool) : Math.max(...tpPool);
     const tpDist = Math.abs(tp - price);
 
     const grossRR = tpDist / slDist;
@@ -328,17 +367,32 @@ function evaluateHighRewardSetup(symbol, data, nowMs) {
     const netProfit = tpDist - price * (FEE_PER_SIDE + SLIP_PER_SIDE) - tp * (FEE_PER_SIDE + SLIP_PER_SIDE) - price * adverseFundingFrac;
     const netRR = netLoss > 0 ? netProfit / netLoss : 0;
 
-    if (netRR < 4.0) continue;
+    if (netRR < MIN_QUALIFYING_NET_RR) continue;
 
     const triggerTs = latest15m.closeTime;
     const triggerPkt = formatPktTimestamp(triggerTs);
-    const isTop15 = netRR >= 5.0;
-    const tierName = isTop15 ? "HIGHEST_1_TO_5_PLUS" : "QUALIFIED_1_TO_4";
-    const topic = isTop15 ? "nexus_high_reward_1_5" : "nexus_qualified_1_4";
-    const alertType = isTop15 ? "OPPORTUNITY_1_TO_5" : "OPPORTUNITY_1_TO_4";
+    const isTop15 = netRR >= HIGHEST_PRIORITY_NET_RR;
+    const isPriority14 = netRR >= PRIORITY_1_TO_4_NET_RR;
+    const tierName = isTop15
+      ? "HIGHEST_1_TO_5_PLUS"
+      : isPriority14
+      ? "QUALIFIED_1_TO_4"
+      : "QUALIFIED_STANDARD";
+    const topic = isTop15
+      ? "nexus_high_reward_1_5"
+      : isPriority14
+      ? "nexus_qualified_1_4"
+      : "nexus_qualified_1_4";
+    const alertType = isTop15
+      ? "OPPORTUNITY_1_TO_5"
+      : isPriority14
+      ? "OPPORTUNITY_1_TO_4"
+      : "OPPORTUNITY_1_TO_4";
     const title = isTop15
       ? `NEXUS 1:5 HIGH REWARD OPPORTUNITY • ${symbol} ${dir}`
-      : `NEXUS QUALIFIED 1:4 OPPORTUNITY (1:${netRR.toFixed(2)}) • ${symbol} ${dir}`;
+      : isPriority14
+      ? `NEXUS QUALIFIED 1:4 OPPORTUNITY (1:${netRR.toFixed(2)}) • ${symbol} ${dir}`
+      : `NEXUS QUALIFIED 1:2+ OPPORTUNITY (1:${netRR.toFixed(2)}) • ${symbol} ${dir}`;
 
     candidates.push({
       symbol,
@@ -354,6 +408,7 @@ function evaluateHighRewardSetup(symbol, data, nowMs) {
       entryPrice: price,
       stopLoss: sl,
       takeProfit: tp,
+      leverage: leverageAssumed,
       grossRR,
       netRR,
       fundingRatePercent: fr,

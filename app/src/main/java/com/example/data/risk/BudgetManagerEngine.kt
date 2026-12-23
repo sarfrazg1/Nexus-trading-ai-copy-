@@ -76,7 +76,7 @@ object BudgetManagerEngine {
             )
         }
 
-        val effectiveLeverage = requestedLeverage.coerceIn(1, budgetConfig.leverageLimit.coerceAtLeast(1))
+        val effectiveLeverage = requestedLeverage.coerceIn(1, budgetConfig.leverageLimit.coerceIn(1, 5))
         val slDistancePerUnit = abs(entryPrice - stopLossPrice)
         val feeRateSide = budgetConfig.feeRatePercentPerSide.coerceAtLeast(0.0) / 100.0
         val slippageRateSide = budgetConfig.slippagePercentPerSide.coerceAtLeast(0.0) / 100.0

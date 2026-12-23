@@ -206,6 +206,7 @@ class FuturesScannerRepository(
         val verdict = centralAuthority.evaluateAndDecide(context, candidates)
         if (verdict.state.isApproved) {
             recordApprovedForwardValidation(verdict)
+            getAutoPaperTradeRepository()?.recordFromCentralVerdict(verdict, sourceEngine = source)
         }
         if (centralAuthority.isNotificationEligible(verdict)) {
             val dispatched = notificationManager?.notifyCentralApprovedSignal(
@@ -433,6 +434,7 @@ class FuturesScannerRepository(
 
     private fun updateScannerSignalListsOnly(signal: FuturesScanSignal) {
         if (signal.lifecycle == FuturesSignalLifecycle.ENTRY_CONFIRMED) {
+            getAutoPaperTradeRepository()?.recordFromFuturesSignal(signal, sourceEngine = "Futures Scanner")
             val existingActive = _scannerState.value.activeSignals.firstOrNull { it.symbol == signal.symbol }
             if (existingActive != null) return
             _scannerState.update { state ->
@@ -547,6 +549,9 @@ class FuturesScannerRepository(
         result: HighRewardScanResult,
         nowMs: Long = System.currentTimeMillis()
     ) {
+        result.qualifiedOpportunities.forEach { opp ->
+            getAutoPaperTradeRepository()?.recordFromHighReward(opp, sourceEngine = "High Reward Detector")
+        }
         _highRewardState.update { prev ->
             val archivedNewly = mutableListOf<HighRewardOpportunity>()
             val existingRetained = prev.activeOpportunities
@@ -1192,7 +1197,7 @@ class FuturesScannerRepository(
                 riskCurrency = curr,
                 pkrPerUsdtRate = obj.optDouble("pkrRate", 278.5),
                 maxRiskPercent = obj.optDouble("maxRiskPct", 1.0),
-                leverageLimit = obj.optInt("levLimit", 5),
+                leverageLimit = obj.optInt("levLimit", 5).coerceIn(1, 5),
                 feeRatePercentPerSide = obj.optDouble("feePct", 0.05),
                 slippagePercentPerSide = obj.optDouble("slipPct", 0.03),
                 dailyLossWarningPercent = obj.optDouble("dailyWarnPct", 3.0),
@@ -1639,6 +1644,11 @@ class FuturesScannerRepository(
             _forwardValidationRecords.value = list
         } catch (_: Exception) {
         }
+    }
+
+    fun getAutoPaperTradeRepository(): com.example.data.journal.AutoPaperTradeRepository? {
+        val ctx = appContext ?: return null
+        return com.example.data.journal.AutoPaperTradeRepository.getInstance(ctx)
     }
 
     companion object {

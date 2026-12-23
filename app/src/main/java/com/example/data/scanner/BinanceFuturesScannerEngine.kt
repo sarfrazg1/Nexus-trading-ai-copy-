@@ -26,7 +26,7 @@ object BinanceFuturesScannerEngine {
     const val EXIT_TAKER_FEE_RATE = 0.0005  // 0.05% per side on notional
     const val MAINTENANCE_MARGIN_RATE = 0.005 // Conservative 0.5% isolated MMR
     const val ESTIMATED_FUNDING_INTERVALS = 1.0 // 1x 8h cycle expected hold horizon
-    const val MAX_ALLOWED_LEVERAGE = 10
+    const val MAX_ALLOWED_LEVERAGE = 5
     const val MIN_REALISTIC_SL_PERCENT = 0.25
     const val MAX_REALISTIC_SL_PERCENT = 8.0
     const val MAX_LIQUIDATION_SL_RATIO = 0.55 // SL must trigger with >=45% buffer before liquidation

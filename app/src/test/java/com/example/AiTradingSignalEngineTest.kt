@@ -198,28 +198,68 @@ class AiTradingSignalEngineTest {
             )
         }
 
+        val baseSmc = com.example.data.smc.SmcCalculationEngine.analyze("BTC", "Bitcoin", CandleTimeframe.H1, candles)
+        val lastClose = candles.last().close
+        val smcWithStructure = baseSmc.copy(
+            marketStructure = baseSmc.marketStructure.copy(
+                swingPoints = baseSmc.marketStructure.swingPoints.filterNot { it.isHigh && it.price > lastClose }
+            ),
+            priceZones = baseSmc.priceZones.filterNot { it.centralPrice > lastClose },
+            orderBlocks = baseSmc.orderBlocks.filterNot { !it.type.isBullish && it.bottomPrice > lastClose },
+            fibonacci = null,
+            liquidity = baseSmc.liquidity.copy(
+                pools = listOf(
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_bsl_1",
+                        type = com.example.data.smc.LiquidityPoolType.BUY_SIDE_LIQUIDITY,
+                        priceLevel = lastClose * 1.05,
+                        swingIndices = listOf(10, 20),
+                        isSwept = false,
+                        description = "Prior HTF BSL 1"
+                    ),
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_bsl_2",
+                        type = com.example.data.smc.LiquidityPoolType.BUY_SIDE_LIQUIDITY,
+                        priceLevel = lastClose * 1.12,
+                        swingIndices = listOf(30, 40),
+                        isSwept = false,
+                        description = "Prior HTF BSL 2"
+                    ),
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_bsl_3",
+                        type = com.example.data.smc.LiquidityPoolType.EQUAL_HIGHS,
+                        priceLevel = lastClose * 1.18,
+                        swingIndices = listOf(50, 60),
+                        isSwept = false,
+                        description = "Prior HTF EQH 3"
+                    )
+                )
+            )
+        )
+
         val signal = AiTradingSignalEngine.generateSignal(
             symbol = "BTC",
             assetName = "Bitcoin",
-            currentPrice = candles.last().close,
+            currentPrice = lastClose,
             dataStatus = MarketDataStatus.LIVE,
             dataSourceName = "Binance Futures (LIVE)",
             lastUpdatedTime = System.currentTimeMillis(),
             primaryTimeframe = CandleTimeframe.H1,
             candles = candles,
             technicalAnalysis = null,
-            smcAnalysis = null,
+            smcAnalysis = smcWithStructure,
             mtfSnapshots = mtfBullish
         )
 
-        assertEquals("Aligned bullish trend + MTF should produce LONG", SignalDecision.LONG, signal.decision)
+        assertEquals("Aligned bullish trend + MTF should produce LONG (reason=${signal.noTradeReason?.code})", SignalDecision.LONG, signal.decision)
         val plan = signal.riskPlan
         assertNotNull(plan)
         assertTrue(plan!!.stopLoss < plan.entryPrice)
         assertTrue(plan.takeProfit1 > plan.entryPrice)
         assertTrue(plan.takeProfit2 > plan.takeProfit1)
         assertTrue(plan.takeProfit3 > plan.takeProfit2)
-        assertTrue(plan.riskRewardRatio >= 1.5)
+        assertTrue("Net R:R at TP2 must be >= 2.0", plan.riskRewardRatio >= 2.0)
+        assertTrue("Leverage must be capped at 5x", plan.suggestedMaxLeverage in 1..5)
         assertTrue(signal.confidence.totalScore >= 60)
     }
 
@@ -242,28 +282,68 @@ class AiTradingSignalEngineTest {
             )
         }
 
+        val baseSmc = com.example.data.smc.SmcCalculationEngine.analyze("ETH", "Ethereum", CandleTimeframe.H1, candles)
+        val lastClose = candles.last().close
+        val smcWithStructure = baseSmc.copy(
+            marketStructure = baseSmc.marketStructure.copy(
+                swingPoints = baseSmc.marketStructure.swingPoints.filterNot { !it.isHigh && it.price < lastClose }
+            ),
+            priceZones = baseSmc.priceZones.filterNot { it.centralPrice < lastClose },
+            orderBlocks = baseSmc.orderBlocks.filterNot { it.type.isBullish && it.topPrice < lastClose },
+            fibonacci = null,
+            liquidity = baseSmc.liquidity.copy(
+                pools = listOf(
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_ssl_1",
+                        type = com.example.data.smc.LiquidityPoolType.SELL_SIDE_LIQUIDITY,
+                        priceLevel = lastClose * 0.95,
+                        swingIndices = listOf(10, 20),
+                        isSwept = false,
+                        description = "Prior HTF SSL 1"
+                    ),
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_ssl_2",
+                        type = com.example.data.smc.LiquidityPoolType.SELL_SIDE_LIQUIDITY,
+                        priceLevel = lastClose * 0.88,
+                        swingIndices = listOf(30, 40),
+                        isSwept = false,
+                        description = "Prior HTF SSL 2"
+                    ),
+                    com.example.data.smc.LiquidityPool(
+                        id = "test_ssl_3",
+                        type = com.example.data.smc.LiquidityPoolType.EQUAL_LOWS,
+                        priceLevel = lastClose * 0.82,
+                        swingIndices = listOf(50, 60),
+                        isSwept = false,
+                        description = "Prior HTF EQL 3"
+                    )
+                )
+            )
+        )
+
         val signal = AiTradingSignalEngine.generateSignal(
             symbol = "ETH",
             assetName = "Ethereum",
-            currentPrice = candles.last().close,
+            currentPrice = lastClose,
             dataStatus = MarketDataStatus.LIVE,
             dataSourceName = "Binance Futures (LIVE)",
             lastUpdatedTime = System.currentTimeMillis(),
             primaryTimeframe = CandleTimeframe.H1,
             candles = candles,
             technicalAnalysis = null,
-            smcAnalysis = null,
+            smcAnalysis = smcWithStructure,
             mtfSnapshots = mtfBearish
         )
 
-        assertEquals("Aligned bearish trend + MTF should produce SHORT", SignalDecision.SHORT, signal.decision)
+        assertEquals("Aligned bearish trend + MTF should produce SHORT (reason=${signal.noTradeReason?.code})", SignalDecision.SHORT, signal.decision)
         val plan = signal.riskPlan
         assertNotNull(plan)
         assertTrue(plan!!.stopLoss > plan.entryPrice)
         assertTrue(plan.takeProfit1 < plan.entryPrice)
         assertTrue(plan.takeProfit2 < plan.takeProfit1)
         assertTrue(plan.takeProfit3 < plan.takeProfit2)
-        assertTrue(plan.riskRewardRatio >= 1.5)
+        assertTrue("Net R:R at TP2 must be >= 2.0", plan.riskRewardRatio >= 2.0)
+        assertTrue("Leverage must be capped at 5x", plan.suggestedMaxLeverage in 1..5)
     }
 
     @Test

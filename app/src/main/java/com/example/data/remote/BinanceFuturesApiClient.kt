@@ -144,7 +144,7 @@ class BinanceFuturesApiClient(
 
         // Use cache if under 15 seconds fresh
         val cached = candleCache[cacheKey]
-        if (cached != null && now - cached.timestamp < 15_000) {
+        if (cached != null && now - cached.timestamp < 15_000 && cached.candles.size >= limit) {
             candleProvenance[cacheKey] = CandleFetchProvenance(
                 symbol = normalizedSymbol,
                 timeframe = timeframe,

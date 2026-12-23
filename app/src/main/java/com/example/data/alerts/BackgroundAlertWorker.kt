@@ -84,14 +84,30 @@ class BackgroundAlertWorker(
                     (settingsRepo.soundEffectsEnabled.value || scannerRepo.scannerState.value.soundAlertsEnabled)
                 for (pair in watchlistPairs.take(6)) {
                     try {
-                        val c15m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M15, limit = 50)
-                        val c1h = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H1, limit = 50)
-                        val c4h = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H4, limit = 30)
-                        val c5m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 30)
-                        val resolvedStatus = apiClient.resolveCandleFetchStatus(pair.symbol, CandleTimeframe.M15, c15m)
-                        val completed15m = TimeZoneUtils.filterCompletedCandles(c15m)
+                        val raw15m = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.M15,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+                        )
+                        val raw1h = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.H1,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H
+                        )
+                        val raw4h = apiClient.fetchFuturesCandles(
+                            pair.symbol,
+                            CandleTimeframe.H4,
+                            limit = HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                        )
+                        val raw5m = apiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 30)
+                        val nowBgMs = System.currentTimeMillis()
+                        val resolvedStatus = apiClient.resolveCandleFetchStatus(pair.symbol, CandleTimeframe.M15, raw15m, nowBgMs)
+                        val c15m = TimeZoneUtils.filterCompletedCandles(raw15m, nowBgMs)
+                        val c1h = TimeZoneUtils.filterCompletedCandles(raw1h, nowBgMs)
+                        val c4h = TimeZoneUtils.filterCompletedCandles(raw4h, nowBgMs)
+                        val c5m = TimeZoneUtils.filterCompletedCandles(raw5m, nowBgMs)
                         val currentPrice = livePrices[pair.symbol]?.takeIf { it > 0.0 }
-                            ?: completed15m.lastOrNull()?.close
+                            ?: c15m.lastOrNull()?.close
                             ?: 0.0
                         val fundingSnap = if (currentPrice > 0.0) apiClient.fetchFundingRateSnapshot(pair.symbol) else null
                         scannerRepo.evaluatePairWithCentralAuthority(
@@ -109,11 +125,18 @@ class BackgroundAlertWorker(
                             dataStatus = resolvedStatus.dataStatus,
                             dataSourceName = resolvedStatus.dataSourceName,
                             playSound = playSound,
-                            source = "WorkManager Background Scanner (15m)"
+                            source = "WorkManager Background Scanner (15m)",
+                            referenceTimeMs = nowBgMs
                         )
                     } catch (_: Exception) {
                     }
                 }
+            }
+            try {
+                com.example.data.journal.AutoPaperTradeRepository.getInstance(applicationContext)
+                    .refreshPendingAndOpenTrades(apiClient, System.currentTimeMillis())
+            } catch (e: Exception) {
+                Log.w(TAG, "Auto paper trade refresh skipped: ${e.message}")
             }
             Result.success()
         } catch (e: Exception) {

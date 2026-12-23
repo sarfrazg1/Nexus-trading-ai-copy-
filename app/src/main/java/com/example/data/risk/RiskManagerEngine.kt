@@ -172,7 +172,7 @@ object RiskManagerEngine {
         checks.add(posCheck)
 
         // 6. Leverage Cap
-        val levLimit = budgetConfig.leverageLimit.coerceIn(1, 20)
+        val levLimit = budgetConfig.leverageLimit.coerceIn(1, 5)
         val levCheck = when {
             requestedLeverage <= 0 -> RiskCheckItem(
                 category = RiskCheckCategory.LEVERAGE_CAP,
@@ -188,10 +188,10 @@ object RiskManagerEngine {
                 actualValue = "${requestedLeverage}x",
                 limitValue = "<= ${levLimit}x"
             )
-            requestedLeverage >= 8 -> RiskCheckItem(
+            requestedLeverage >= 5 -> RiskCheckItem(
                 category = RiskCheckCategory.LEVERAGE_CAP,
                 decision = RiskDecision.WARNING,
-                reason = "High leverage (${requestedLeverage}x) accelerates liquidation risk on volatile wicks.",
+                reason = "Maximum cap leverage (${requestedLeverage}x) accelerates liquidation risk on volatile wicks.",
                 actualValue = "${requestedLeverage}x",
                 limitValue = "<= ${levLimit}x"
             )

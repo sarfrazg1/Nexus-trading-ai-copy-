@@ -617,7 +617,7 @@ private fun BudgetManagerSectionCard(
                             maxRiskPercent = newRiskPct,
                             dailyLossWarningPercent = dailyWarnPctText.toDoubleOrNull()?.coerceIn(0.5, 25.0) ?: cfg.dailyLossWarningPercent,
                             maxTradesPerDay = maxTradesText.toIntOrNull()?.coerceIn(1, 20) ?: cfg.maxTradesPerDay,
-                            leverageLimit = levLimitText.toIntOrNull()?.coerceIn(1, 20) ?: cfg.leverageLimit
+                            leverageLimit = levLimitText.toIntOrNull()?.coerceIn(1, 5) ?: cfg.leverageLimit.coerceIn(1, 5)
                         )
                     )
                 },

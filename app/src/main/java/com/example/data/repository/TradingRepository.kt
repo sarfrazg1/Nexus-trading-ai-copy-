@@ -1928,16 +1928,26 @@ class TradingRepository(
             )
         }
 
+        if (gatedSignal.decision == SignalDecision.LONG || gatedSignal.decision == SignalDecision.SHORT) {
+            sharedScannerRepo.getAutoPaperTradeRepository()?.recordFromAiSignal(
+                signal = gatedSignal,
+                sourceEngine = "AI Signal Engine"
+            )
+        }
+
         gatedSignal
     }
 
     suspend fun fetchBacktestInputsForSymbols(
         symbols: List<String>,
-        lookbackDays: Int = 180,
+        lookbackDays: Int = 365,
         onProgress: (String) -> Unit = {}
     ): List<com.example.data.timemachine.SingleCoinHistoricalInput> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val startMs = now - (lookbackDays.coerceIn(7, 210).toLong() * 86_400_000L)
+        val effectiveDays = lookbackDays.coerceIn(30, 400)
+        val startMs = now - (effectiveDays.toLong() * 86_400_000L)
+        val warmup1hStartMs = startMs - (30L * 86_400_000L)
+        val warmup4hStartMs = startMs - (60L * 86_400_000L)
         val normalizedList = symbols.map {
             val up = it.uppercase(Locale.US).trim()
             if (up.endsWith("USDT")) up else "${up}USDT"
@@ -1945,13 +1955,23 @@ class TradingRepository(
 
         val results = mutableListOf<com.example.data.timemachine.SingleCoinHistoricalInput>()
         for ((idx, pair) in normalizedList.withIndex()) {
-            onProgress("Fetching ${idx + 1}/${normalizedList.size}: $pair (${lookbackDays}d 15M/HTF & funding)...")
+            onProgress("Fetching ${idx + 1}/${normalizedList.size}: $pair (${effectiveDays}d 15M/HTF & funding)...")
             val input = coroutineScope {
-                val c15Deferred = async { futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.M15, startMs, now) }
-                val c1hDeferred = async { futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.H1, startMs, now, maxBars = 5000) }
-                val c4hDeferred = async { futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.H4, startMs, now, maxBars = 1500) }
-                val c1dDeferred = async { futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.D1, startMs - (120L * 86_400_000L), now, maxBars = 400) }
-                val fundDeferred = async { futuresApiClient.fetchHistoricalFundingRatesPaginated(pair, startMs, now) }
+                val c15Deferred = async {
+                    futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.M15, startMs, now, maxBars = 36_000)
+                }
+                val c1hDeferred = async {
+                    futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.H1, warmup1hStartMs, now, maxBars = 10_000)
+                }
+                val c4hDeferred = async {
+                    futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.H4, warmup4hStartMs, now, maxBars = 3_000)
+                }
+                val c1dDeferred = async {
+                    futuresApiClient.fetchHistoricalCandlesPaginated(pair, CandleTimeframe.D1, startMs - (180L * 86_400_000L), now, maxBars = 600)
+                }
+                val fundDeferred = async {
+                    futuresApiClient.fetchHistoricalFundingRatesPaginated(pair, startMs, now)
+                }
                 com.example.data.timemachine.SingleCoinHistoricalInput(
                     symbol = pair,
                     candles15m = c15Deferred.await(),
@@ -1962,6 +1982,9 @@ class TradingRepository(
                 )
             }
             results.add(input)
+            if (idx < normalizedList.lastIndex) {
+                kotlinx.coroutines.delay(120L)
+            }
         }
         results
     }

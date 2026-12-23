@@ -12,8 +12,9 @@ import java.util.UUID
 enum class OpportunityPriorityTier(val label: String, val isQualified: Boolean) {
     HIGHEST_1_TO_5_PLUS("NEXUS 1:5 HIGH REWARD OPPORTUNITY", true),
     QUALIFIED_1_TO_4("NEXUS QUALIFIED 1:4 OPPORTUNITY", true),
+    QUALIFIED_STANDARD("NEXUS QUALIFIED 1:2+ OPPORTUNITY", true),
     WAIT_FUNDING_UNAVAILABLE("WAIT / FUNDING DATA UNAVAILABLE", false),
-    WAIT_BELOW_1_TO_4("WAIT — Below 1:4 Net R:R", false),
+    WAIT_BELOW_1_TO_4("WAIT — Below Minimum Net R:R", false),
     WAIT_TRIGGER_NOT_CONFIRMED("WAIT — Entry Trigger Unconfirmed", false),
     WAIT_INSUFFICIENT_STRUCTURE("WAIT — Structure / Safety Rejected", false)
 }
@@ -99,8 +100,10 @@ data class HighRewardOpportunity(
         get() = when {
             tier == OpportunityPriorityTier.HIGHEST_1_TO_5_PLUS ->
                 "NEXUS 1:5 HIGH REWARD OPPORTUNITY • $symbol ${direction.name}"
-            isQualified ->
+            tier == OpportunityPriorityTier.QUALIFIED_1_TO_4 ->
                 "NEXUS QUALIFIED 1:4 OPPORTUNITY (1:${String.format(Locale.US, "%.2f", netRiskRewardRatio)}) • $symbol ${direction.name}"
+            isQualified ->
+                "NEXUS QUALIFIED 1:2+ OPPORTUNITY (1:${String.format(Locale.US, "%.2f", netRiskRewardRatio)}) • $symbol ${direction.name}"
             else ->
                 "WAIT • $symbol (${tier.label})"
         }
@@ -143,7 +146,7 @@ data class HighRewardScanState(
     val activeOpportunities: List<HighRewardOpportunity> = emptyList(),
     val archivedOpportunities: List<HighRewardOpportunity> = emptyList(),
     val diagnostics: List<HighRewardCandidateDiagnostic> = emptyList(),
-    val waitBannerMessage: String = "WAIT — Scanning Binance USDT-M pairs for genuine >=1:4 net R:R setups (highest priority >=1:5). Never forces trades.",
+    val waitBannerMessage: String = "WAIT — Scanning Binance USDT-M pairs for genuine >=1:2 net R:R setups (priority labels >=1:4 & >=1:5). Never forces trades.",
     val lastScannedTimestampMs: Long = 0L,
     val lastScannedPkt: String = "Not scanned yet"
 )

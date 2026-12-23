@@ -1223,4 +1223,167 @@ object StrategyBacktestEngine {
         val ms = (candles.last().closeTime - candles.first().openTime).coerceAtLeast(0L)
         return ms / 86_400_000.0
     }
+
+    /**
+     * Item 9: Replays historical futures candles through the exact HighRewardOpportunityDetector
+     * and AutoPaperTradeEvaluator rules (3h fill window, SL-first on same candle, 3d expiry -> EXPIRED,
+     * fees/slippage/historical funding) with zero look-ahead bias.
+     * Reports Full Period and Last 3 Months Holdout separately.
+     */
+    suspend fun runExactDetector12MonthBacktest(
+        inputs: List<SingleCoinHistoricalInput>,
+        nowMs: Long = System.currentTimeMillis(),
+        sampleStepBars: Int = 4, // Evaluate every 1h on 15M closed bars for fast mobile replay while still strictly causal
+        onProgress: (String) -> Unit = {}
+    ): ExactDetectorBacktestReport {
+        val allSimulatedTrades = mutableListOf<com.example.data.journal.AutoPaperTradeEntity>()
+        val coinSummaries = mutableListOf<ExactCoinBacktestSummary>()
+        val holdoutCutoffMs = nowMs - (90L * 86_400_000L)
+        val step = sampleStepBars.coerceAtLeast(1)
+
+        for ((coinIdx, input) in inputs.withIndex()) {
+            val c15 = input.candles15m.filter { it.closeTime <= nowMs }.sortedBy { it.openTime }
+            val c1h = input.candles1h.filter { it.closeTime <= nowMs }.sortedBy { it.openTime }
+            val c4h = input.candles4h.filter { it.closeTime <= nowMs }.sortedBy { it.openTime }
+            val funding = input.fundingHistory.sortedBy { it.fundingTimeMs }
+
+            if (c15.size < com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M ||
+                c1h.size < com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H ||
+                c4h.size < com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+            ) {
+                coinSummaries.add(
+                    ExactCoinBacktestSummary(
+                        symbol = input.symbol,
+                        coverageDays = estimateCoverageDays(c15),
+                        summary = com.example.data.journal.AutoPaperPerformanceSummary()
+                    )
+                )
+                continue
+            }
+
+            val base = input.symbol.removeSuffix("USDT")
+            val coinTrades = mutableListOf<com.example.data.journal.AutoPaperTradeEntity>()
+            val seenKeys = mutableSetOf<String>()
+            var h1Idx = 0
+            var h4Idx = 0
+            var fundIdx = 0
+            val startIndex = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+            val maxIndex = c15.size - 1
+
+            onProgress("Replaying ${coinIdx + 1}/${inputs.size}: ${input.symbol} (${c15.size} 15M bars)...")
+
+            var i = startIndex
+            while (i < maxIndex) {
+                val bar = c15[i]
+                val evalTimeMs = bar.closeTime
+
+                while (h1Idx < c1h.size && c1h[h1Idx].closeTime <= evalTimeMs) h1Idx++
+                while (h4Idx < c4h.size && c4h[h4Idx].closeTime <= evalTimeMs) h4Idx++
+                while (fundIdx < funding.size && funding[fundIdx].fundingTimeMs <= evalTimeMs) fundIdx++
+
+                if (h1Idx >= com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H &&
+                    h4Idx >= com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                ) {
+                    val slice15m = c15.subList(max(0, i + 1 - com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M), i + 1)
+                    val slice1h = c1h.subList(max(0, h1Idx - com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H), h1Idx)
+                    val slice4h = c4h.subList(max(0, h4Idx - com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H), h4Idx)
+                    val latestFundingPct = if (fundIdx > 0 && abs(evalTimeMs - funding[fundIdx - 1].fundingTimeMs) <= 8L * 3600_000L + 600_000L) {
+                        funding[fundIdx - 1].fundingRateFraction * 100.0
+                    } else null
+                    val latestFundingTs = if (latestFundingPct != null && fundIdx > 0) evalTimeMs else null
+
+                    val scanRes = com.example.data.scanner.HighRewardOpportunityDetector.scanPair(
+                        symbol = input.symbol,
+                        baseAsset = base,
+                        currentPrice = bar.close,
+                        candles4h = slice4h,
+                        candles1h = slice1h,
+                        candles15m = slice15m,
+                        fundingRatePercent = latestFundingPct,
+                        referenceTimeMs = evalTimeMs,
+                        fundingDataTimestampMs = latestFundingTs,
+                        isFundingDataStale = latestFundingPct == null
+                    )
+
+                    val opp = scanRes.qualifiedOpportunities.firstOrNull()
+                    if (opp != null) {
+                        val key = com.example.data.journal.AutoPaperTradeEvaluator.buildSetupKey(
+                            symbol = opp.symbol,
+                            direction = opp.direction.name,
+                            signalTimeMs = evalTimeMs,
+                            sourceEngine = "HighRewardOpportunityDetector",
+                            entryPrice = opp.entryPrice,
+                            stopLoss = opp.stopLoss,
+                            takeProfit = opp.takeProfit
+                        )
+                        if (seenKeys.add(key)) {
+                            val futureEndMs = evalTimeMs +
+                                com.example.data.journal.AutoPaperTradeEvaluator.FILL_WINDOW_MS +
+                                com.example.data.journal.AutoPaperTradeEvaluator.MAX_OPEN_DURATION_MS +
+                                (15L * 60_000L)
+                            val futureBars = ArrayList<Candle>()
+                            var j = i + 1
+                            while (j < c15.size && c15[j].openTime <= futureEndMs) {
+                                futureBars.add(c15[j])
+                                j++
+                            }
+                            val initial = com.example.data.journal.AutoPaperTradeEntity(
+                                setupKey = key,
+                                symbol = opp.symbol,
+                                direction = opp.direction.name,
+                                signalTimeMs = evalTimeMs,
+                                entryPrice = opp.entryPrice,
+                                stopLoss = opp.stopLoss,
+                                takeProfit = opp.takeProfit,
+                                sourceEngine = "HighRewardOpportunityDetector"
+                            )
+                            val resolved = com.example.data.journal.AutoPaperTradeEvaluator.evaluateTrade(
+                                trade = initial,
+                                candlesSinceSignal = futureBars,
+                                fundingEvents = funding,
+                                nowMs = nowMs
+                            )
+                            coinTrades.add(resolved)
+                            allSimulatedTrades.add(resolved)
+                        }
+                    }
+                }
+                i += step
+            }
+
+            coinSummaries.add(
+                ExactCoinBacktestSummary(
+                    symbol = input.symbol,
+                    coverageDays = estimateCoverageDays(c15),
+                    summary = com.example.data.journal.AutoPaperTradeEvaluator.computePerformanceSummary(coinTrades, nowMs = nowMs)
+                )
+            )
+        }
+
+        val fullSummary = com.example.data.journal.AutoPaperTradeEvaluator.computePerformanceSummary(allSimulatedTrades, nowMs = nowMs)
+        val last3MonthsTrades = allSimulatedTrades.filter { it.signalTimeMs >= holdoutCutoffMs }
+        val holdoutSummary = com.example.data.journal.AutoPaperTradeEvaluator.computePerformanceSummary(last3MonthsTrades, nowMs = nowMs)
+
+        return ExactDetectorBacktestReport(
+            symbolsTested = inputs.map { it.symbol },
+            fullPeriodSummary = fullSummary,
+            lastThreeMonthsSummary = holdoutSummary,
+            coinSummaries = coinSummaries,
+            resolutionNote = "Replayed with exact HighRewardOpportunityDetector + Item 7 rules on closed 15M bars (every ${step * 15} min) due to public free Binance REST pagination limits (~525k 1m bars/coin/year). Live auto paper trades track 1m candles."
+        )
+    }
 }
+
+data class ExactCoinBacktestSummary(
+    val symbol: String,
+    val coverageDays: Double,
+    val summary: com.example.data.journal.AutoPaperPerformanceSummary
+)
+
+data class ExactDetectorBacktestReport(
+    val symbolsTested: List<String>,
+    val fullPeriodSummary: com.example.data.journal.AutoPaperPerformanceSummary,
+    val lastThreeMonthsSummary: com.example.data.journal.AutoPaperPerformanceSummary,
+    val coinSummaries: List<ExactCoinBacktestSummary>,
+    val resolutionNote: String
+)

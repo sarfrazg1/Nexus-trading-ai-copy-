@@ -39,7 +39,7 @@ class MasterUpgradePart4Test {
         val nowMs = 1795521600000L // 2026-11-24 12:00:00 UTC -> 17:00:00 PKT
         // Construct realistic HTF bullish pullback + 15M bullish structure with structural HTF liquidity target above
         val candles4h = buildBullishHtfPullbackWithSupplyAbove(
-            count = 30,
+            count = 150,
             barMs = 4 * 3_600_000L,
             nowMs = nowMs,
             priorPeak = 106_000.0,
@@ -47,7 +47,7 @@ class MasterUpgradePart4Test {
             currentPrice = 100_000.0
         )
         val candles1h = buildBullishHtfPullbackWithSupplyAbove(
-            count = 50,
+            count = 300,
             barMs = 3_600_000L,
             nowMs = nowMs,
             priorPeak = 105_500.0,
@@ -55,7 +55,7 @@ class MasterUpgradePart4Test {
             currentPrice = 100_000.0
         )
         val candles15m = buildLongBreakout15m(
-            count = 50,
+            count = 200,
             nowMs = nowMs,
             supportFloor = 99_600.0,
             breakoutClose = 100_050.0,
@@ -118,7 +118,7 @@ class MasterUpgradePart4Test {
         val nowMs = 1795521600000L
         // 1. Genuine SHORT setup with HTF sell-side liquidity target well below
         val candles4hShort = buildBearishHtfBounceWithLiquidityBelow(
-            count = 30,
+            count = 150,
             barMs = 4 * 3_600_000L,
             nowMs = nowMs,
             priorBottom = 2_820.0,
@@ -126,7 +126,7 @@ class MasterUpgradePart4Test {
             currentPrice = 3_000.0
         )
         val candles1hShort = buildBearishHtfBounceWithLiquidityBelow(
-            count = 50,
+            count = 300,
             barMs = 3_600_000L,
             nowMs = nowMs,
             priorBottom = 2_840.0,
@@ -134,7 +134,7 @@ class MasterUpgradePart4Test {
             currentPrice = 3_000.0
         )
         val candles15mShort = buildShortBreakdown15m(
-            count = 50,
+            count = 200,
             nowMs = nowMs,
             resistanceCeiling = 3_012.0,
             breakdownClose = 2_996.0
@@ -160,15 +160,15 @@ class MasterUpgradePart4Test {
 
         // 2. Tight range with < 1:4 R:R MUST be rejected cleanly as WAIT (never widen TP artificially!)
         val tight4h = buildBullishHtfPullbackWithSupplyAbove(
-            count = 30,
+            count = 150,
             barMs = 4 * 3_600_000L,
             nowMs = nowMs,
-            priorPeak = 100_900.0, // only +0.85% above vs ~0.45% SL -> ~1.9 gross R:R (< 4.0)
+            priorPeak = 100_900.0, // only +0.85% above vs ~0.45% SL -> ~1.9 gross R:R (< 2.0)
             pullbackBottom = 99_600.0,
             currentPrice = 100_000.0
         )
         val tight1h = buildBullishHtfPullbackWithSupplyAbove(
-            count = 50,
+            count = 300,
             barMs = 3_600_000L,
             nowMs = nowMs,
             priorPeak = 100_850.0,
@@ -176,7 +176,7 @@ class MasterUpgradePart4Test {
             currentPrice = 100_000.0
         )
         val tight15m = buildLongBreakout15m(
-            count = 50,
+            count = 200,
             nowMs = nowMs,
             supportFloor = 99_550.0,
             breakoutClose = 100_050.0,
@@ -208,8 +208,8 @@ class MasterUpgradePart4Test {
             symbol = "BTCUSDT",
             baseAsset = "BTC",
             currentPrice = 99_810.0,
-            candles4h = buildBullishHtfPullbackWithSupplyAbove(30, 4 * 3_600_000L, nowMs, 106_000.0, 99_800.0, 100_000.0),
-            candles1h = buildBullishHtfPullbackWithSupplyAbove(50, 3_600_000L, nowMs, 105_500.0, 99_700.0, 100_000.0),
+            candles4h = buildBullishHtfPullbackWithSupplyAbove(150, 4 * 3_600_000L, nowMs, 106_000.0, 99_800.0, 100_000.0),
+            candles1h = buildBullishHtfPullbackWithSupplyAbove(300, 3_600_000L, nowMs, 105_500.0, 99_700.0, 100_000.0),
             candles15m = unconfirmed15m,
             candles5m = unconfirmed15m.takeLast(30),
             fundingRatePercent = 0.01,
@@ -458,8 +458,8 @@ class MasterUpgradePart4Test {
                 i < count - 3 -> pullbackBottom + ((currentPrice - pullbackBottom) * (i - spikeIdx) / maxOf(1, count - 3 - spikeIdx))
                 else -> currentPrice - (count - 1 - i) * 40.0
             }
-            val barHigh = if (i == spikeIdx) priorPeak else price + (currentPrice * 0.004)
-            val barLow = price - (currentPrice * 0.004)
+            val barHigh = if (i == spikeIdx) priorPeak else minOf(price + (currentPrice * 0.004), currentPrice)
+            val barLow = if (i == spikeIdx) price - (currentPrice * 0.004) else barHigh - (currentPrice * 0.012)
             list.add(
                 Candle(
                     openTime = openT,
@@ -538,8 +538,8 @@ class MasterUpgradePart4Test {
                 i < count - 3 -> bounceTop - ((bounceTop - currentPrice) * (i - flushIdx) / maxOf(1, count - 3 - flushIdx))
                 else -> currentPrice + (count - 1 - i) * 2.0
             }
-            val barLow = if (i == flushIdx) priorBottom else price - (currentPrice * 0.004)
-            val barHigh = price + (currentPrice * 0.004)
+            val barLow = if (i == flushIdx) priorBottom else maxOf(price - (currentPrice * 0.004), currentPrice)
+            val barHigh = if (i == flushIdx) price + (currentPrice * 0.004) else barLow + (currentPrice * 0.012)
             list.add(
                 Candle(
                     openTime = openT,

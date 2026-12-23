@@ -36,6 +36,13 @@ import kotlin.math.min
  */
 object AiTradingSignalEngine {
 
+    const val MIN_NET_RR_AT_TP2 = 2.0
+    const val MAX_ENTRY_ATR_DISTANCE = 1.0
+    const val MAX_SUGGESTED_LEVERAGE = 5
+    const val DEFAULT_FEE_RATE_PER_SIDE = 0.0005
+    const val DEFAULT_SLIPPAGE_RATE_PER_SIDE = 0.0003
+    const val DEFAULT_FUNDING_RATE_FRACTION = 0.0001
+
     suspend fun generateSignal(
         symbol: String,
         assetName: String,
@@ -659,7 +666,7 @@ object AiTradingSignalEngine {
                 unmitigatedOB = unmitigatedBullishOB,
                 nearestSupport = nearestSupport,
                 goldenPocket = goldenPocket,
-                fibAnalysis = smc.fibonacci
+                smc = smc
             )
         } else {
             calculateShortRiskPlan(
@@ -668,27 +675,73 @@ object AiTradingSignalEngine {
                 unmitigatedOB = unmitigatedBearishOB,
                 nearestResistance = nearestResistance,
                 goldenPocket = goldenPocket,
-                fibAnalysis = smc.fibonacci
+                smc = smc
+            )
+        }
+
+        if (riskPlan == null) {
+            return@withContext createNoTradeSignal(
+                symbol = symbol,
+                assetName = assetName,
+                primaryTimeframe = primaryTimeframe,
+                code = "INSUFFICIENT_STRUCTURE_TP",
+                headline = "WAIT / NO TRADE — Insufficient Real Opposing Chart Levels",
+                explanation = "Could not identify real opposing chart structure (resistance/supply/BSL/swing highs for LONG; support/demand/SSL/swing lows for SHORT) to place genuine TP1 and TP2 targets without using fixed multiples.",
+                conflictingFactors = listOf(
+                    "Fixed R:R multiple targets are disabled",
+                    "Missing at least 2 distinct opposing structural levels beyond entry"
+                ),
+                recommendedAction = "Stay in NO TRADE until clear opposing market structure forms.",
+                dataSource = dataSourceName,
+                freshness = dataStatus.label,
+                timestamp = now,
+                formattedTime = formattedTime,
+                confidence = confidenceBreakdown,
+                timeframeConditions = tfConditions
             )
         }
 
         // ----------------------------------------------------
-        // 7. RISK-TO-REWARD VALIDATION GATE
+        // 7. ENTRY DISTANCE (<= 1.0 ATR) & NET R:R AT TP2 (>= 2.0) GATES
         // ----------------------------------------------------
-        if (riskPlan.riskRewardRatio < 1.5) {
+        val entryDistanceAtr = if (atr > 0.0) abs(currentPrice - riskPlan.entryPrice) / atr else 0.0
+        if (entryDistanceAtr > MAX_ENTRY_ATR_DISTANCE) {
+            return@withContext createNoTradeSignal(
+                symbol = symbol,
+                assetName = assetName,
+                primaryTimeframe = primaryTimeframe,
+                code = "ENTRY_TOO_FAR_FROM_PRICE",
+                headline = "WAIT / NO TRADE — Entry ${String.format(Locale.US, "%.2f", entryDistanceAtr)} ATR Away",
+                explanation = "Structural entry (${formatPrice(riskPlan.entryPrice)}) is ${String.format(Locale.US, "%.2f", entryDistanceAtr)} ATR away from current price (${formatPrice(currentPrice)}), exceeding the maximum ${String.format(Locale.US, "%.1f", MAX_ENTRY_ATR_DISTANCE)} ATR limit.",
+                conflictingFactors = listOf(
+                    "Entry price: ${formatPrice(riskPlan.entryPrice)}",
+                    "Current price: ${formatPrice(currentPrice)}",
+                    "ATR(14): ${formatPrice(atr)} (distance ${String.format(Locale.US, "%.2f", entryDistanceAtr)} ATR > ${MAX_ENTRY_ATR_DISTANCE} ATR)"
+                ),
+                recommendedAction = "Wait for price to pull closer to the structural entry zone (within 1.0 ATR).",
+                dataSource = dataSourceName,
+                freshness = dataStatus.label,
+                timestamp = now,
+                formattedTime = formattedTime,
+                confidence = confidenceBreakdown,
+                timeframeConditions = tfConditions
+            )
+        }
+
+        if (riskPlan.riskRewardRatio < MIN_NET_RR_AT_TP2) {
             return@withContext createNoTradeSignal(
                 symbol = symbol,
                 assetName = assetName,
                 primaryTimeframe = primaryTimeframe,
                 code = "POOR_RISK_REWARD",
-                headline = "Unfavorable Risk-to-Reward Ratio (${riskPlan.riskRewardFormatted})",
-                explanation = "Calculated Risk-to-Reward is ${riskPlan.riskRewardFormatted}, which is below the mandatory 1:1.5 threshold. Taking this trade exposes capital to asymmetric risk.",
+                headline = "Unfavorable Net Risk-to-Reward at TP2 (${riskPlan.riskRewardFormatted})",
+                explanation = "Calculated Net Risk-to-Reward at structural TP2 (${riskPlan.takeProfit2Formatted}) after fees, slippage & funding is ${riskPlan.riskRewardFormatted}, which is below the mandatory 1:${String.format(Locale.US, "%.1f", MIN_NET_RR_AT_TP2)} threshold.",
                 conflictingFactors = listOf(
                     "Calculated Risk: ${String.format(Locale.US, "%.2f", riskPlan.estimatedRiskPercent)}%",
-                    "Calculated Reward (TP2): ${String.format(Locale.US, "%.2f", riskPlan.potentialRewardPercent)}%",
-                    "Target is too close or Stop Loss is too wide relative to market structure"
+                    "Calculated Reward (structural TP2): ${String.format(Locale.US, "%.2f", riskPlan.potentialRewardPercent)}%",
+                    "Net R:R at TP2 ${riskPlan.riskRewardFormatted} < 1:${String.format(Locale.US, "%.1f", MIN_NET_RR_AT_TP2)}"
                 ),
-                recommendedAction = "Wait for a deeper pullback into the entry zone to improve the entry price and tighten the stop loss.",
+                recommendedAction = "Wait for a pullback into the entry zone or clearer opposing structure before entering.",
                 dataSource = dataSourceName,
                 freshness = dataStatus.label,
                 timestamp = now,
@@ -787,8 +840,8 @@ object AiTradingSignalEngine {
         unmitigatedOB: OrderBlock?,
         nearestSupport: PriceLevelZone?,
         goldenPocket: FibLevel?,
-        fibAnalysis: FibonacciAnalysis?
-    ): RiskManagementPlan {
+        smc: SmcAnalysisResult
+    ): RiskManagementPlan? {
         // Entry zone: between current price and nearest discount structural level
         val entryLow = unmitigatedOB?.bottomPrice
             ?: goldenPocket?.price?.let { min(currentPrice, it) }
@@ -801,36 +854,44 @@ object AiTradingSignalEngine {
             ?: nearestSupport?.let { it.lowerPrice - (atr * 0.35) }
             ?: (entryMid - atr * 1.5)
 
-        // Ensure SL is strictly below entry and realistic (minimum 0.7%, max 5.0%)
+        // Ensure SL is strictly below entry and realistic (minimum 0.8%, max 5.0%)
         val minSlDist = entryMid * 0.008
         val maxSlDist = entryMid * 0.05
         val slDist = (entryMid - rawSl).coerceIn(minSlDist, maxSlDist)
         val stopLoss = entryMid - slDist
         val riskPercent = (slDist / entryMid) * 100.0
 
-        // Targets based on R:R and ordered Fib extensions strictly above TP1
-        val tp1 = entryMid + (slDist * 1.6)
-        val fibExtensions = fibAnalysis?.extensionLevels.orEmpty()
-            .map { it.price }
-            .sorted()
-        val tp2 = fibExtensions.firstOrNull { it > tp1 + (slDist * 0.5) }
-            ?: (entryMid + (slDist * 2.8))
-        val tp3 = fibExtensions.firstOrNull { it > tp2 + (slDist * 0.5) }
-            ?: (entryMid + (slDist * 4.2))
+        // Targets strictly from real opposing chart structure (NO fixed multiples)
+        val orderedTargets = extractOrderedStructuralTargets(
+            isLong = true,
+            entryPrice = entryMid,
+            atr = atr,
+            smc = smc
+        )
+        if (orderedTargets.size < 2) return null
+
+        val tp1 = orderedTargets[0]
+        val tp2 = orderedTargets[1]
+        val tp3 = orderedTargets.getOrNull(2) ?: tp2
 
         val tp1Dist = ((tp1 - entryMid) / entryMid) * 100.0
         val tp2Dist = ((tp2 - entryMid) / entryMid) * 100.0
         val tp3Dist = ((tp3 - entryMid) / entryMid) * 100.0
-        val rrRatio = ((tp2 - entryMid) / slDist).coerceAtLeast(1.0)
+        val netRrAtTp2 = calculateNetRiskRewardAtTarget(
+            isLong = true,
+            entryPrice = entryMid,
+            stopLoss = stopLoss,
+            takeProfit = tp2
+        )
 
-        // Leverage capped based on Risk %: Never exceed 10x!
+        // Leverage capped strictly at 5x everywhere
         val suggestedLeverage = calculateSafeLeverage(riskPercent)
         val leverageTier = when {
-            suggestedLeverage <= 3 -> "Low Risk (2x - 3x)"
-            suggestedLeverage <= 6 -> "Moderate (4x - 6x)"
-            else -> "Disciplined Cap (7x - 10x)"
+            suggestedLeverage <= 2 -> "Conservative (1x - 2x)"
+            suggestedLeverage <= 3 -> "Low Risk (3x)"
+            else -> "Disciplined Cap (4x - 5x)"
         }
-        val levExplanation = "Max $suggestedLeverage" + "x based on ${String.format(Locale.US, "%.2f", riskPercent)}% stop loss distance. Keeps trade liquidation well beyond invalidation point."
+        val levExplanation = "Max ${suggestedLeverage}x (hard cap 5x) based on ${String.format(Locale.US, "%.2f", riskPercent)}% stop loss distance. Keeps liquidation well beyond invalidation."
 
         val invalidation = "Hourly candle close below ${formatPrice(stopLoss)} or Bearish CHoCH on Lower Timeframe."
 
@@ -851,8 +912,8 @@ object AiTradingSignalEngine {
             takeProfit3 = tp3,
             takeProfit3Formatted = formatPrice(tp3),
             takeProfit3DistancePercent = tp3Dist,
-            riskRewardRatio = rrRatio,
-            riskRewardFormatted = "1 : ${String.format(Locale.US, "%.1f", rrRatio)}",
+            riskRewardRatio = netRrAtTp2,
+            riskRewardFormatted = "1 : ${String.format(Locale.US, "%.2f", netRrAtTp2)}",
             estimatedRiskPercent = riskPercent,
             potentialRewardPercent = tp2Dist,
             suggestedMaxLeverage = suggestedLeverage,
@@ -868,8 +929,8 @@ object AiTradingSignalEngine {
         unmitigatedOB: OrderBlock?,
         nearestResistance: PriceLevelZone?,
         goldenPocket: FibLevel?,
-        fibAnalysis: FibonacciAnalysis?
-    ): RiskManagementPlan {
+        smc: SmcAnalysisResult
+    ): RiskManagementPlan? {
         // Entry zone: between current price and nearest premium structural level
         val entryHigh = unmitigatedOB?.topPrice
             ?: goldenPocket?.price?.let { max(currentPrice, it) }
@@ -888,28 +949,36 @@ object AiTradingSignalEngine {
         val stopLoss = entryMid + slDist
         val riskPercent = (slDist / entryMid) * 100.0
 
-        val tp1 = entryMid - (slDist * 1.6)
-        val fibExtensions = fibAnalysis?.extensionLevels.orEmpty()
-            .filter { !fibAnalysis!!.isUptrendSwing }
-            .map { it.price }
-            .sortedDescending()
-        val tp2 = fibExtensions.firstOrNull { it < tp1 - (slDist * 0.5) }
-            ?: (entryMid - (slDist * 2.8))
-        val tp3 = fibExtensions.firstOrNull { it < tp2 - (slDist * 0.5) }
-            ?: (entryMid - (slDist * 4.2))
+        // Targets strictly from real opposing chart structure (NO fixed multiples)
+        val orderedTargets = extractOrderedStructuralTargets(
+            isLong = false,
+            entryPrice = entryMid,
+            atr = atr,
+            smc = smc
+        )
+        if (orderedTargets.size < 2) return null
+
+        val tp1 = orderedTargets[0]
+        val tp2 = orderedTargets[1]
+        val tp3 = orderedTargets.getOrNull(2) ?: tp2
 
         val tp1Dist = ((entryMid - tp1) / entryMid) * 100.0
         val tp2Dist = ((entryMid - tp2) / entryMid) * 100.0
         val tp3Dist = ((entryMid - tp3) / entryMid) * 100.0
-        val rrRatio = ((entryMid - tp2) / slDist).coerceAtLeast(1.0)
+        val netRrAtTp2 = calculateNetRiskRewardAtTarget(
+            isLong = false,
+            entryPrice = entryMid,
+            stopLoss = stopLoss,
+            takeProfit = tp2
+        )
 
         val suggestedLeverage = calculateSafeLeverage(riskPercent)
         val leverageTier = when {
-            suggestedLeverage <= 3 -> "Low Risk (2x - 3x)"
-            suggestedLeverage <= 6 -> "Moderate (4x - 6x)"
-            else -> "Disciplined Cap (7x - 10x)"
+            suggestedLeverage <= 2 -> "Conservative (1x - 2x)"
+            suggestedLeverage <= 3 -> "Low Risk (3x)"
+            else -> "Disciplined Cap (4x - 5x)"
         }
-        val levExplanation = "Max $suggestedLeverage" + "x based on ${String.format(Locale.US, "%.2f", riskPercent)}% stop loss distance. Never risk more than 1-2% of total account balance."
+        val levExplanation = "Max ${suggestedLeverage}x (hard cap 5x) based on ${String.format(Locale.US, "%.2f", riskPercent)}% stop loss distance. Never risk more than 1-2% of total account balance."
 
         val invalidation = "Hourly candle close above ${formatPrice(stopLoss)} or Bullish CHoCH on Lower Timeframe."
 
@@ -930,8 +999,8 @@ object AiTradingSignalEngine {
             takeProfit3 = tp3,
             takeProfit3Formatted = formatPrice(tp3),
             takeProfit3DistancePercent = tp3Dist,
-            riskRewardRatio = rrRatio,
-            riskRewardFormatted = "1 : ${String.format(Locale.US, "%.1f", rrRatio)}",
+            riskRewardRatio = netRrAtTp2,
+            riskRewardFormatted = "1 : ${String.format(Locale.US, "%.2f", netRrAtTp2)}",
             estimatedRiskPercent = riskPercent,
             potentialRewardPercent = tp2Dist,
             suggestedMaxLeverage = suggestedLeverage,
@@ -941,9 +1010,98 @@ object AiTradingSignalEngine {
         )
     }
 
+    internal fun extractOrderedStructuralTargets(
+        isLong: Boolean,
+        entryPrice: Double,
+        atr: Double,
+        smc: SmcAnalysisResult
+    ): List<Double> {
+        val minStep = max(atr * 0.25, entryPrice * 0.0025)
+        val rawLevels = mutableListOf<Double>()
+
+        if (isLong) {
+            smc.priceZones
+                .filter { (it.type == PriceZoneType.RESISTANCE || it.type == PriceZoneType.SUPPLY) && it.centralPrice > entryPrice }
+                .forEach { rawLevels.add(it.centralPrice) }
+            smc.liquidity.pools
+                .filter {
+                    (it.type == LiquidityPoolType.BUY_SIDE_LIQUIDITY || it.type == LiquidityPoolType.EQUAL_HIGHS) &&
+                        it.priceLevel > entryPrice
+                }
+                .forEach { rawLevels.add(it.priceLevel) }
+            smc.marketStructure.swingPoints
+                .filter { it.isHigh && it.price > entryPrice }
+                .forEach { rawLevels.add(it.price) }
+            smc.orderBlocks
+                .filter { it.type == OrderBlockType.BEARISH && it.status != OrderBlockStatus.INVALIDATED && it.bottomPrice > entryPrice }
+                .forEach { rawLevels.add(it.bottomPrice) }
+            smc.fibonacci?.takeIf { it.isUptrendSwing }?.extensionLevels
+                ?.filter { it.price > entryPrice }
+                ?.forEach { rawLevels.add(it.price) }
+
+            val sorted = rawLevels.filter { it.isFinite() && it - entryPrice >= minStep }.sorted()
+            val distinct = mutableListOf<Double>()
+            for (lvl in sorted) {
+                if (distinct.isEmpty() || lvl - distinct.last() >= minStep) {
+                    distinct.add(lvl)
+                }
+            }
+            return distinct
+        } else {
+            smc.priceZones
+                .filter { (it.type == PriceZoneType.SUPPORT || it.type == PriceZoneType.DEMAND) && it.centralPrice > 0.0 && it.centralPrice < entryPrice }
+                .forEach { rawLevels.add(it.centralPrice) }
+            smc.liquidity.pools
+                .filter {
+                    (it.type == LiquidityPoolType.SELL_SIDE_LIQUIDITY || it.type == LiquidityPoolType.EQUAL_LOWS) &&
+                        it.priceLevel > 0.0 && it.priceLevel < entryPrice
+                }
+                .forEach { rawLevels.add(it.priceLevel) }
+            smc.marketStructure.swingPoints
+                .filter { !it.isHigh && it.price > 0.0 && it.price < entryPrice }
+                .forEach { rawLevels.add(it.price) }
+            smc.orderBlocks
+                .filter { it.type == OrderBlockType.BULLISH && it.status != OrderBlockStatus.INVALIDATED && it.topPrice > 0.0 && it.topPrice < entryPrice }
+                .forEach { rawLevels.add(it.topPrice) }
+            smc.fibonacci?.takeIf { !it.isUptrendSwing }?.extensionLevels
+                ?.filter { it.price > 0.0 && it.price < entryPrice }
+                ?.forEach { rawLevels.add(it.price) }
+
+            val sorted = rawLevels.filter { it.isFinite() && entryPrice - it >= minStep }.sortedDescending()
+            val distinct = mutableListOf<Double>()
+            for (lvl in sorted) {
+                if (distinct.isEmpty() || distinct.last() - lvl >= minStep) {
+                    distinct.add(lvl)
+                }
+            }
+            return distinct
+        }
+    }
+
+    internal fun calculateNetRiskRewardAtTarget(
+        isLong: Boolean,
+        entryPrice: Double,
+        stopLoss: Double,
+        takeProfit: Double,
+        feeRatePerSide: Double = DEFAULT_FEE_RATE_PER_SIDE,
+        slippageRatePerSide: Double = DEFAULT_SLIPPAGE_RATE_PER_SIDE,
+        fundingRateFraction: Double = DEFAULT_FUNDING_RATE_FRACTION
+    ): Double {
+        if (!entryPrice.isFinite() || !stopLoss.isFinite() || !takeProfit.isFinite() || entryPrice <= 0.0) return 0.0
+        val slDist = if (isLong) entryPrice - stopLoss else stopLoss - entryPrice
+        val tpDist = if (isLong) takeProfit - entryPrice else entryPrice - takeProfit
+        if (slDist <= 0.0 || tpDist <= 0.0) return 0.0
+
+        val costSide = feeRatePerSide + slippageRatePerSide
+        val fundingCost = entryPrice * fundingRateFraction.coerceAtLeast(0.0)
+        val netLoss = slDist + entryPrice * costSide + stopLoss * costSide + fundingCost
+        val netProfit = tpDist - entryPrice * costSide - takeProfit * costSide - fundingCost
+        return if (netLoss > 0.0 && netProfit > 0.0) netProfit / netLoss else 0.0
+    }
+
     private fun calculateSafeLeverage(riskPercent: Double): Int {
         val target = floor(10.0 / max(1.0, riskPercent)).toInt()
-        return target.coerceIn(2, 10)
+        return target.coerceIn(1, MAX_SUGGESTED_LEVERAGE)
     }
 
     // -----------------------------------------------------------------------------------------

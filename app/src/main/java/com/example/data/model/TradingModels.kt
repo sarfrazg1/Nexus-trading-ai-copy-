@@ -238,6 +238,7 @@ enum class NavigationTab(val title: String) {
     ANALYSIS("Technical Analysis"),
     AI_SIGNALS("AI Signals"),
     PAPER_TRADING("Paper Trade"),
+    PERFORMANCE("Performance"),
     NEXUS_AI("NEXUS AI"),
     SCANNER("Scanner"),
     NEWS("News"),

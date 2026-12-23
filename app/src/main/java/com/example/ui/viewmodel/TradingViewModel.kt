@@ -42,6 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -194,7 +195,13 @@ data class TradingUiState(
     val strategyBacktestReport: com.example.data.timemachine.MultiCoinBacktestReport? = null,
     val isRunningStrategyBacktest: Boolean = false,
     val strategyBacktestProgress: String? = null,
-    val strategyBacktestError: String? = null
+    val strategyBacktestError: String? = null,
+    // Item 7-9: Immutable Auto Paper Journal & 12M Exact Detector Replay
+    val autoPaperTrades: List<com.example.data.journal.AutoPaperTradeEntity> = emptyList(),
+    val isRefreshingAutoTrades: Boolean = false,
+    val exactBacktestReport: com.example.data.timemachine.ExactDetectorBacktestReport? = null,
+    val isRunningExactBacktest: Boolean = false,
+    val exactBacktestProgress: String? = null
 ) {
     val selectedAssetDetail: MarketAsset?
         get() = selectedAssetId?.let { id -> assets.firstOrNull { it.id == id } }
@@ -298,6 +305,13 @@ class TradingViewModel(
     private val _isRunningStrategyBacktest = MutableStateFlow(false)
     private val _strategyBacktestProgress = MutableStateFlow<String?>(null)
     private val _strategyBacktestError = MutableStateFlow<String?>(null)
+    private var autoPaperCollectorJob: Job? = null
+    private var autoPaperRepo: com.example.data.journal.AutoPaperTradeRepository? = null
+    private val _autoPaperTrades = MutableStateFlow<List<com.example.data.journal.AutoPaperTradeEntity>>(emptyList())
+    private val _isRefreshingAutoTrades = MutableStateFlow(false)
+    private val _exactBacktestReport = MutableStateFlow<com.example.data.timemachine.ExactDetectorBacktestReport?>(null)
+    private val _isRunningExactBacktest = MutableStateFlow(false)
+    private val _exactBacktestProgress = MutableStateFlow<String?>(null)
 
     val uiState: StateFlow<TradingUiState> = combine(
         combine(
@@ -464,7 +478,12 @@ class TradingViewModel(
             strategyBacktestReport = _strategyBacktestReport.value,
             isRunningStrategyBacktest = _isRunningStrategyBacktest.value,
             strategyBacktestProgress = _strategyBacktestProgress.value,
-            strategyBacktestError = _strategyBacktestError.value
+            strategyBacktestError = _strategyBacktestError.value,
+            autoPaperTrades = _autoPaperTrades.value,
+            isRefreshingAutoTrades = _isRefreshingAutoTrades.value,
+            exactBacktestReport = _exactBacktestReport.value,
+            isRunningExactBacktest = _isRunningExactBacktest.value,
+            exactBacktestProgress = _exactBacktestProgress.value
         )
     }.stateIn(
         scope = viewModelScope,
@@ -993,20 +1012,35 @@ class TradingViewModel(
                         status = com.example.data.scanner.ScannerStatus.SCANNING,
                         currentlyScanning = pair.symbol
                     )
-                    val c15m = repository.futuresApiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M15, limit = 50)
-                    val c1h = repository.futuresApiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H1, limit = 50)
-                    val c4h = repository.futuresApiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.H4, limit = 30)
-                    val c5m = repository.futuresApiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 30)
+                    val c15mRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        pair.symbol,
+                        CandleTimeframe.M15,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+                    )
+                    val c1hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        pair.symbol,
+                        CandleTimeframe.H1,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H
+                    )
+                    val c4hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        pair.symbol,
+                        CandleTimeframe.H4,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                    )
+                    val c5mRaw = repository.futuresApiClient.fetchFuturesCandles(pair.symbol, CandleTimeframe.M5, limit = 60)
                     val nowScanMs = System.currentTimeMillis()
+                    val c15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15mRaw, nowScanMs)
+                    val c1h = com.example.util.TimeZoneUtils.filterCompletedCandles(c1hRaw, nowScanMs)
+                    val c4h = com.example.util.TimeZoneUtils.filterCompletedCandles(c4hRaw, nowScanMs)
+                    val c5m = com.example.util.TimeZoneUtils.filterCompletedCandles(c5mRaw, nowScanMs)
                     val resolvedStatus = repository.futuresApiClient.resolveCandleFetchStatus(
                         symbol = pair.symbol,
                         timeframe = CandleTimeframe.M15,
-                        candles = c15m,
+                        candles = c15mRaw,
                         nowMs = nowScanMs
                     )
-                    val completed15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15m, nowScanMs)
                     val currentPrice = pair.currentPrice.takeIf { it > 0.0 }
-                        ?: completed15m.lastOrNull()?.close
+                        ?: c15m.lastOrNull()?.close
                         ?: 0.0
                     val fundingSnap = if (currentPrice > 0.0) repository.futuresApiClient.fetchFundingRateSnapshot(pair.symbol) else null
                     val playHrSound = repository.notificationManager.isSoundAlertsEnabled() &&
@@ -1107,6 +1141,23 @@ class TradingViewModel(
         newsTranslationService = com.example.data.news.NewsTranslationService(appContext)
         paperTradingRepo = com.example.data.paper.PaperTradingRepository(appContext)
         startPaperPortfolioCollector()
+        autoPaperRepo = com.example.data.journal.AutoPaperTradeRepository.getInstance(appContext)
+        autoPaperCollectorJob?.cancel()
+        autoPaperCollectorJob = viewModelScope.launch {
+            autoPaperRepo?.observeAllTrades()?.collect { rows ->
+                _autoPaperTrades.value = rows
+                _learningUpdate.value++
+            }
+        }
+        viewModelScope.launch {
+            _isRefreshingAutoTrades.value = true
+            try {
+                autoPaperRepo?.refreshPendingAndOpenTrades(repository.futuresApiClient)
+            } catch (_: Exception) {
+            } finally {
+                _isRefreshingAutoTrades.value = false
+            }
+        }
         val initialPrices = buildLivePriceMap(repository.assets.value)
         if (initialPrices.isNotEmpty()) {
             paperTradingRepo.onLivePricesUpdated(initialPrices)
@@ -2042,19 +2093,34 @@ class TradingViewModel(
                 try {
                     val normSym = symbol.uppercase().let { if (it.endsWith("USDT")) it else "${it}USDT" }
                     val base = normSym.removeSuffix("USDT")
-                    val c15m = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M15, limit = 50)
-                    val c1h = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.H1, limit = 50)
-                    val c4h = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.H4, limit = 30)
-                    val c5m = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M5, limit = 30)
+                    val c15mRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.M15,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+                    )
+                    val c1hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.H1,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H
+                    )
+                    val c4hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.H4,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                    )
+                    val c5mRaw = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M5, limit = 60)
                     val nowDlMs = System.currentTimeMillis()
+                    val c15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15mRaw, nowDlMs)
+                    val c1h = com.example.util.TimeZoneUtils.filterCompletedCandles(c1hRaw, nowDlMs)
+                    val c4h = com.example.util.TimeZoneUtils.filterCompletedCandles(c4hRaw, nowDlMs)
+                    val c5m = com.example.util.TimeZoneUtils.filterCompletedCandles(c5mRaw, nowDlMs)
                     val resolvedStatus = repository.futuresApiClient.resolveCandleFetchStatus(
                         symbol = normSym,
                         timeframe = CandleTimeframe.M15,
-                        candles = c15m,
+                        candles = c15mRaw,
                         nowMs = nowDlMs
                     )
-                    val completed15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15m, nowDlMs)
-                    val price = completed15m.lastOrNull()?.close ?: 0.0
+                    val price = c15m.lastOrNull()?.close ?: 0.0
                     val fundingSnap = if (price > 0.0) repository.futuresApiClient.fetchFundingRateSnapshot(normSym) else null
                     val verdict = futuresScannerRepo.evaluatePairWithCentralAuthority(
                         symbol = normSym,
@@ -2100,19 +2166,34 @@ class TradingViewModel(
                 try {
                     val normSym = symbol.uppercase().let { if (it.endsWith("USDT")) it else "${it}USDT" }
                     val base = normSym.removeSuffix("USDT")
-                    val c15m = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M15, limit = 60)
-                    val c1h = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.H1, limit = 60)
-                    val c4h = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.H4, limit = 30)
-                    val c5m = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M5, limit = 30)
+                    val c15mRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.M15,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_15M
+                    )
+                    val c1hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.H1,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_1H
+                    )
+                    val c4hRaw = repository.futuresApiClient.fetchFuturesCandles(
+                        normSym,
+                        CandleTimeframe.H4,
+                        limit = com.example.data.scanner.HighRewardOpportunityDetector.REQUIRED_FETCH_CANDLES_4H
+                    )
+                    val c5mRaw = repository.futuresApiClient.fetchFuturesCandles(normSym, CandleTimeframe.M5, limit = 60)
                     val nowDlMs = System.currentTimeMillis()
+                    val c15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15mRaw, nowDlMs)
+                    val c1h = com.example.util.TimeZoneUtils.filterCompletedCandles(c1hRaw, nowDlMs)
+                    val c4h = com.example.util.TimeZoneUtils.filterCompletedCandles(c4hRaw, nowDlMs)
+                    val c5m = com.example.util.TimeZoneUtils.filterCompletedCandles(c5mRaw, nowDlMs)
                     val resolvedStatus = repository.futuresApiClient.resolveCandleFetchStatus(
                         symbol = normSym,
                         timeframe = CandleTimeframe.M15,
-                        candles = c15m,
+                        candles = c15mRaw,
                         nowMs = nowDlMs
                     )
-                    val completed15m = com.example.util.TimeZoneUtils.filterCompletedCandles(c15m, nowDlMs)
-                    val price = completed15m.lastOrNull()?.close ?: 0.0
+                    val price = c15m.lastOrNull()?.close ?: 0.0
                     val fundingSnap = if (price > 0.0) repository.futuresApiClient.fetchFundingRateSnapshot(normSym) else null
                     val verdict = futuresScannerRepo.evaluatePairWithCentralAuthority(
                         symbol = normSym,
@@ -2339,8 +2420,8 @@ class TradingViewModel(
             suggestedOrderType = com.example.data.paper.PaperOrderType.MARKET,
             entryPrice = plan.entryPrice,
             stopLoss = plan.stopLoss,
-            takeProfit = plan.takeProfit3,
-            leverage = plan.suggestedMaxLeverage.coerceIn(1, 10),
+            takeProfit = plan.takeProfit2,
+            leverage = plan.suggestedMaxLeverage.coerceIn(1, 5),
             riskRewardLabel = plan.riskRewardFormatted,
             netRiskRewardRatio = netRr,
             setupQualityScore = signal.strictQualityReport?.totalScore ?: signal.confidence.totalScore,
@@ -2364,7 +2445,7 @@ class TradingViewModel(
             entryPrice = signal.entryPrice,
             stopLoss = signal.stopLoss,
             takeProfit = signal.takeProfit2,
-            leverage = signal.suggestedLeverage.coerceIn(1, 10),
+            leverage = signal.suggestedLeverage.coerceIn(1, 5),
             riskRewardLabel = "1:${String.format(java.util.Locale.US, "%.2f", netRr)}",
             netRiskRewardRatio = netRr,
             setupQualityScore = signal.qualityScore,
@@ -2579,6 +2660,53 @@ class TradingViewModel(
                 _strategyBacktestProgress.value = null
             } finally {
                 _isRunningStrategyBacktest.value = false
+            }
+        }
+    }
+
+    fun refreshAutoPaperTrades() {
+        if (_isRefreshingAutoTrades.value) return
+        val repo = autoPaperRepo ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isRefreshingAutoTrades.value = true
+            try {
+                repo.refreshPendingAndOpenTrades(repository.futuresApiClient, System.currentTimeMillis())
+            } catch (_: Exception) {
+            } finally {
+                _isRefreshingAutoTrades.value = false
+            }
+        }
+    }
+
+    fun run12MonthExactBacktest(symbols: List<String> = emptyList()) {
+        if (_isRunningExactBacktest.value) return
+        val targetSymbols = symbols.ifEmpty {
+            futuresScannerRepo.getSelectedPairs().map { it.symbol }.ifEmpty {
+                listOf("BTCUSDT", "ETHUSDT", "SOLUSDT")
+            }
+        }
+        _isRunningExactBacktest.value = true
+        _exactBacktestProgress.value = "Preparing 12-month Binance Futures history (${targetSymbols.size} pairs)..."
+        viewModelScope.launch {
+            try {
+                val inputs = repository.fetchBacktestInputsForSymbols(targetSymbols, lookbackDays = 365) { msg ->
+                    _exactBacktestProgress.value = msg
+                }
+                val report = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    com.example.data.timemachine.StrategyBacktestEngine.runExactDetector12MonthBacktest(
+                        inputs = inputs,
+                        onProgress = { msg -> _exactBacktestProgress.value = msg }
+                    )
+                }
+                _exactBacktestReport.value = report
+                _exactBacktestProgress.value = null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _userMessage.value = "12M exact backtest failed: ${e.message}"
+                _exactBacktestProgress.value = null
+            } finally {
+                _isRunningExactBacktest.value = false
             }
         }
     }

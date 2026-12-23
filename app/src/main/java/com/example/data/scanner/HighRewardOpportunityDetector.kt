@@ -30,8 +30,12 @@ import kotlin.math.min
  */
 object HighRewardOpportunityDetector {
 
-    const val MIN_QUALIFYING_NET_RR = 4.0
+    const val MIN_QUALIFYING_NET_RR = 2.0
+    const val PRIORITY_1_TO_4_NET_RR = 4.0
     const val HIGHEST_PRIORITY_NET_RR = 5.0
+    const val REQUIRED_FETCH_CANDLES_1H = 300
+    const val REQUIRED_FETCH_CANDLES_4H = 150
+    const val REQUIRED_FETCH_CANDLES_15M = 200
     const val MIN_CONFIRMED_MODEL_CONFIDENCE = 60
     const val MIN_REALISTIC_SL_PERCENT = 0.25
     const val MAX_REALISTIC_SL_PERCENT = 6.5
@@ -125,9 +129,9 @@ object HighRewardOpportunityDetector {
         val smc15m = SmcCalculationEngine.analyze(symbol, baseAsset, CandleTimeframe.M15, completed15m)
         val tech1h = TechnicalIndicatorsEngine.analyze(symbol, baseAsset, CandleTimeframe.H1, completed1h)
         val smc1h = SmcCalculationEngine.analyze(symbol, baseAsset, CandleTimeframe.H1, completed1h)
-        val tech4h = if (completed4h.size >= 15) {
+        val tech4h = if (completed4h.isNotEmpty()) {
             TechnicalIndicatorsEngine.analyze(symbol, baseAsset, CandleTimeframe.H4, completed4h)
-        } else tech1h
+        } else null
         val smc4h = if (completed4h.size >= 15) {
             SmcCalculationEngine.analyze(symbol, baseAsset, CandleTimeframe.H4, completed4h)
         } else smc1h
@@ -255,7 +259,7 @@ object HighRewardOpportunityDetector {
         baseAsset: String,
         currentPrice: Double,
         completed15m: List<Candle>,
-        tech4h: com.example.data.indicators.OverallAnalysisResult,
+        tech4h: com.example.data.indicators.OverallAnalysisResult?,
         smc4h: com.example.data.smc.SmcAnalysisResult,
         tech1h: com.example.data.indicators.OverallAnalysisResult,
         smc1h: com.example.data.smc.SmcAnalysisResult,
@@ -273,31 +277,73 @@ object HighRewardOpportunityDetector {
         val isLong = direction == FuturesDirection.LONG
         val atr15m = (tech15m.volatility.atr?.value ?: (currentPrice * 0.01)).coerceAtLeast(currentPrice * 0.002)
         val atr1h = (tech1h.volatility.atr?.value ?: (atr15m * 2.0)).coerceAtLeast(atr15m)
-        val atr4h = (tech4h.volatility.atr?.value ?: (atr1h * 2.2)).coerceAtLeast(atr1h)
+        val atr4h = (tech4h?.volatility?.atr?.value ?: (atr1h * 2.2)).coerceAtLeast(atr1h)
         val atrPct15m = (atr15m / currentPrice) * 100.0
 
-        val ema50_1h = tech1h.trend.emaSet.ema50 ?: currentPrice
-        val ema200_1h = tech1h.trend.emaSet.ema200 ?: currentPrice
-        val ema50_4h = tech4h.trend.emaSet.ema50 ?: currentPrice
+        // Item 2: Never replace missing EMA50/EMA200 with current price — return WAIT with reason.
+        val ema50_1h = tech1h.trend.emaSet.ema50
+        val ema200_1h = tech1h.trend.emaSet.ema200
+        val ema50_4h = tech4h?.trend?.emaSet?.ema50
+        val missingEmas = buildList {
+            if (ema50_1h == null || !ema50_1h.isFinite()) add("1H EMA50")
+            if (ema200_1h == null || !ema200_1h.isFinite()) add("1H EMA200")
+            if (ema50_4h == null || !ema50_4h.isFinite()) add("4H EMA50")
+        }
+        if (missingEmas.isNotEmpty()) {
+            return DirectionEvaluation(
+                opportunity = null,
+                diagnostic = HighRewardCandidateDiagnostic(
+                    symbol = symbol,
+                    bestDirection = direction,
+                    grossRiskRewardRatio = 0.0,
+                    netRiskRewardRatio = 0.0,
+                    tier = OpportunityPriorityTier.WAIT_INSUFFICIENT_STRUCTURE,
+                    reason = "WAIT (${direction.name}): Missing required trend indicator(s): ${missingEmas.joinToString(", ")} (need more closed candles)."
+                )
+            )
+        }
+        val reqEma50_1h = ema50_1h!!
+        val reqEma200_1h = ema200_1h!!
+        val reqEma50_4h = ema50_4h!!
+
         val rsi15m = tech15m.momentum.rsi14 ?: 50.0
         val rvol15m = tech15m.volume.relativeVolume ?: 1.0
 
-        // 1. Structural Confluence Scoring for requested direction
-        var confidence = 0
-        val supportingSignals = mutableListOf<String>()
-
+        // Strict trend filter:
+        // LONG: price > 1h EMA50 > 1h EMA200 AND price > 4h EMA50
+        // SHORT: price < 1h EMA50 < 1h EMA200 AND price < 4h EMA50
         val htfAligned = if (isLong) {
-            currentPrice >= ema50_1h && (ema50_1h >= ema200_1h || currentPrice >= ema50_4h)
+            currentPrice > reqEma50_1h && reqEma50_1h > reqEma200_1h && currentPrice > reqEma50_4h
         } else {
-            currentPrice <= ema50_1h && (ema50_1h <= ema200_1h || currentPrice <= ema50_4h)
+            currentPrice < reqEma50_1h && reqEma50_1h < reqEma200_1h && currentPrice < reqEma50_4h
         }
-        if (htfAligned) {
-            confidence += 25
-            supportingSignals.add(
-                if (isLong) "HTF Bullish Bias: Price above 1H EMA50 (${HighRewardOpportunity.fmtPrice(ema50_1h)})"
-                else "HTF Bearish Bias: Price below 1H EMA50 (${HighRewardOpportunity.fmtPrice(ema50_1h)})"
+        if (!htfAligned) {
+            return DirectionEvaluation(
+                opportunity = null,
+                diagnostic = HighRewardCandidateDiagnostic(
+                    symbol = symbol,
+                    bestDirection = direction,
+                    grossRiskRewardRatio = 0.0,
+                    netRiskRewardRatio = 0.0,
+                    tier = OpportunityPriorityTier.WAIT_INSUFFICIENT_STRUCTURE,
+                    reason = if (isLong) {
+                        "WAIT (LONG): Trend filter failed (requires Price > 1H EMA50 > 1H EMA200 & Price > 4H EMA50)."
+                    } else {
+                        "WAIT (SHORT): Trend filter failed (requires Price < 1H EMA50 < 1H EMA200 & Price < 4H EMA50)."
+                    }
+                )
             )
         }
+
+        // 1. Structural Confluence Scoring for requested direction
+        var confidence = 25
+        val supportingSignals = mutableListOf(
+            if (isLong) {
+                "Strict HTF Bullish Alignment: Price > 1H EMA50 (${HighRewardOpportunity.fmtPrice(reqEma50_1h)}) > 1H EMA200 (${HighRewardOpportunity.fmtPrice(reqEma200_1h)}) & > 4H EMA50 (${HighRewardOpportunity.fmtPrice(reqEma50_4h)})"
+            } else {
+                "Strict HTF Bearish Alignment: Price < 1H EMA50 (${HighRewardOpportunity.fmtPrice(reqEma50_1h)}) < 1H EMA200 (${HighRewardOpportunity.fmtPrice(reqEma200_1h)}) & < 4H EMA50 (${HighRewardOpportunity.fmtPrice(reqEma50_4h)})"
+            }
+        )
 
         val hasStructureBreak = if (isLong) {
             smc15m.marketStructure.isBullishBOSPresent || smc15m.marketStructure.isBullishCHoCHPresent ||
@@ -560,7 +606,7 @@ object HighRewardOpportunityDetector {
                     grossRiskRewardRatio = grossRR,
                     netRiskRewardRatio = netRR,
                     tier = OpportunityPriorityTier.WAIT_BELOW_1_TO_4,
-                    reason = "WAIT (${direction.name}): Net R:R 1:${fmt2(netRR)} (Gross 1:${fmt2(grossRR)}) is below strict 1:4.00 minimum after fees, slippage & funding (${String.format(Locale.US, "%+.4f%%", validFundingPct)})."
+                    reason = "WAIT (${direction.name}): Net R:R 1:${fmt2(netRR)} (Gross 1:${fmt2(grossRR)}) is below minimum 1:${fmt2(MIN_QUALIFYING_NET_RR)} after fees, slippage & funding (${String.format(Locale.US, "%+.4f%%", validFundingPct)})."
                 )
             )
         }
@@ -613,10 +659,10 @@ object HighRewardOpportunityDetector {
             "Insufficient real historical sample (${btResult.sampleSize} matching setup(s) found; need >=$MIN_HISTORICAL_OCCURRENCES_FOR_PROB) — historical target-hit probability withheld (never fabricated)."
         }
 
-        val tier = if (netRR >= HIGHEST_PRIORITY_NET_RR) {
-            OpportunityPriorityTier.HIGHEST_1_TO_5_PLUS
-        } else {
-            OpportunityPriorityTier.QUALIFIED_1_TO_4
+        val tier = when {
+            netRR >= HIGHEST_PRIORITY_NET_RR -> OpportunityPriorityTier.HIGHEST_1_TO_5_PLUS
+            netRR >= PRIORITY_1_TO_4_NET_RR -> OpportunityPriorityTier.QUALIFIED_1_TO_4
+            else -> OpportunityPriorityTier.QUALIFIED_STANDARD
         }
 
         val triggerTsMs = timerResult.triggerTimestampMs
@@ -798,6 +844,8 @@ object HighRewardOpportunityDetector {
         val maxReachableMove = max(atr4h * 3.5, max(atr1h * 6.0, atr15m * 14.0))
             .coerceAtMost(entryPrice * 0.25)
 
+        // Item 3: Pick NEAREST meaningful opposing level (resistance for LONG, support for SHORT), never farthest.
+        val minMeaningfulMove = max(atr15m * 0.5, entryPrice * 0.0025)
         val candidates = mutableListOf<Double>()
         if (direction == FuturesDirection.LONG) {
             smc4h.liquidity.pools.filter { it.priceLevel > entryPrice }.forEach { candidates.add(it.priceLevel) }
@@ -811,8 +859,11 @@ object HighRewardOpportunityDetector {
             completed15m.maxOfOrNull { it.high }?.takeIf { it > entryPrice }?.let { candidates.add(it) }
 
             return candidates
-                .filter { it.isFinite() && it > entryPrice && (it - entryPrice) <= maxReachableMove }
-                .maxOrNull()
+                .filter {
+                    val dist = it - entryPrice
+                    it.isFinite() && dist >= minMeaningfulMove && dist <= maxReachableMove
+                }
+                .minOrNull()
         } else {
             smc4h.liquidity.pools.filter { it.priceLevel < entryPrice }.forEach { candidates.add(it.priceLevel) }
             smc1h.liquidity.pools.filter { it.priceLevel < entryPrice }.forEach { candidates.add(it.priceLevel) }
@@ -825,8 +876,11 @@ object HighRewardOpportunityDetector {
             completed15m.minOfOrNull { it.low }?.takeIf { it > 0.0 && it < entryPrice }?.let { candidates.add(it) }
 
             return candidates
-                .filter { it.isFinite() && it > 0.0 && it < entryPrice && (entryPrice - it) <= maxReachableMove }
-                .minOrNull()
+                .filter {
+                    val dist = entryPrice - it
+                    it.isFinite() && it > 0.0 && dist >= minMeaningfulMove && dist <= maxReachableMove
+                }
+                .maxOrNull()
         }
     }
 
