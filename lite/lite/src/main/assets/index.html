@@ -1,0 +1,225 @@
+<!doctype html><html lang="ur" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{background:#0b1020;color:#eee;font-family:sans-serif;padding:14px;margin:0}
+button{width:100%;padding:16px;margin:6px 0;font-size:18px;border:0;border-radius:10px;background:#f5b83d;color:#111}
+button:disabled{opacity:.4}.card{background:#141b30;border-radius:10px;padding:12px;margin:10px 0;white-space:pre-wrap;line-height:1.8}</style></head>
+<body><h2>NEXUS Lite</h2>
+<button id="scan" onclick="run(scan)">سگنل تلاش کریں</button>
+<button id="test" onclick="run(backtest)">2 سال کا ٹیسٹ</button>
+<div id="status" class="card">بٹن دبائیں۔</div><div id="out"></div>
+<script>
+const waiting={};let seq=0;
+function done(id,ok,b64){const text=new TextDecoder().decode(Uint8Array.from(atob(b64),c=>c.charCodeAt(0)));
+  const w=waiting[id];delete waiting[id];ok?w.res(text):w.rej(new Error(text));}
+const getJson=url=>new Promise((res,rej)=>{const id=++seq;waiting[id]={res,rej};Android.get(id,url);}).then(JSON.parse);
+const CFG = {
+  symbols: ["BTC-USD", "ETH-USD", "SOL-USD", "GC=F", "SI=F", "CL=F", "SPY", "QQQ", "NVDA", "AAPL"],
+  maxPerDay: 2,
+  minRR: 2,              // after costs
+  cost: 0.0015,          // round trip fees + slippage
+  maxHoldMs: 5 * 864e5,
+  newsBeforeMs: 4 * 36e5,
+  newsAfterMs: 1 * 36e5,
+};
+const H = 36e5, DAY = 864e5;
+const CRYPTO = (s) => s.endsWith("-USD");
+
+async function candles(symbol, interval, range) {
+  const j = await getJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}`);
+  const r = j.chart.result[0], q = r.indicators.quote[0];
+  const span = interval === "1h" ? H : DAY;
+  return (r.timestamp || [])
+    .map((t, i) => ({ t: t * 1000, end: t * 1000 + span, o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i] }))
+    .filter((b) => [b.o, b.h, b.l, b.c].every((v) => v > 0) && b.end <= Date.now());
+}
+
+const ema = (a, n) => {
+  if (a.length < n) return null;
+  let e = a.slice(0, n).reduce((x, y) => x + y, 0) / n;
+  for (let i = n; i < a.length; i++) e += (a[i] - e) * (2 / (n + 1));
+  return e;
+};
+const atr = (b) => b.slice(-14).reduce((s, x, i) => {
+  const p = b[b.length - 14 + i - 1].c;
+  return s + Math.max(x.h - x.l, Math.abs(x.h - p), Math.abs(x.l - p));
+}, 0) / 14;
+const dayOf = (t) => Math.floor(t / DAY);
+
+// Daily bars built from 1h bars, so no future data can leak in
+function toDaily(bars) {
+  const out = [];
+  for (const b of bars) {
+    const last = out[out.length - 1];
+    if (last && last.d === dayOf(b.t)) {
+      last.h = Math.max(last.h, b.h); last.l = Math.min(last.l, b.l); last.c = b.c;
+    } else out.push({ d: dayOf(b.t), h: b.h, l: b.l, c: b.c });
+  }
+  return out;
+}
+
+function swings(b) {
+  const highs = [], lows = [];
+  for (let i = 3; i < b.length - 3; i++) {
+    const w = b.slice(i - 3, i + 4);
+    if (b[i].h === Math.max(...w.map((x) => x.h))) highs.push(b[i].h);
+    if (b[i].l === Math.min(...w.map((x) => x.l))) lows.push(b[i].l);
+  }
+  return { highs, lows };
+}
+
+// Liquidity sweep + reclaim, in the direction of the daily trend.
+// bars: closed 1h bars up to now. daily: completed days before the last bar's day.
+function findSignal(symbol, bars, daily, etf) {
+  if (bars.length < 200 || daily.length < 60) return null;
+  const x = bars[bars.length - 1];
+  const closes = daily.map((d) => d.c);
+  const e20 = ema(closes, 20), e50 = ema(closes, 50), last = closes[closes.length - 1];
+  const dir = last > e50 && e20 > e50 ? 1 : last < e50 && e20 < e50 ? -1 : 0;
+  if (!dir) return null;
+
+  // Bitcoin ETF (IBIT) price trend, used only as a stand-in for ETF demand
+  if (etf && (symbol === "BTC-USD" || symbol === "ETH-USD")) {
+    const past = etf.filter((d) => dayOf(d.t) < dayOf(x.t)).map((d) => d.c);
+    const m = ema(past, 20);
+    if (m === null || (past[past.length - 1] - m) * dir < 0) return null;
+  }
+
+  const recent = bars.slice(-200, -1);
+  const s = swings(recent), prev = daily[daily.length - 1];
+  const a = atr(bars);
+  const pools = dir === 1 ? [...s.lows.slice(-6), prev.l] : [...s.highs.slice(-6), prev.h];
+  // Sweep: wick goes beyond the pool, candle closes back inside, previous close was inside too
+  const p = bars[bars.length - 2];
+  const swept = pools.find((lv) => dir === 1
+    ? x.l < lv && x.c > lv && p.c > lv && x.c > x.o
+    : x.h > lv && x.c < lv && p.c < lv && x.c < x.o);
+  if (swept === undefined) return null;
+
+  const entry = x.c;
+  const sl = dir === 1 ? x.l - 0.25 * a : x.h + 0.25 * a;
+  const risk = Math.abs(entry - sl);
+  if (risk < 0.5 * a || risk > 3 * a) return null;
+
+  const levels = (dir === 1 ? [...s.highs, prev.h] : [...s.lows, prev.l])
+    .filter((lv) => (lv - entry) * dir > 0.5 * a);
+  if (!levels.length) return null;
+  const tp = dir === 1 ? Math.min(...levels) : Math.max(...levels); // nearest real level
+  const rr = (Math.abs(tp - entry) - entry * CFG.cost) / (risk + entry * CFG.cost);
+  if (rr < CFG.minRR) return null;
+  return { symbol, dir: dir === 1 ? "LONG" : "SHORT", time: x.end, entry, sl, tp, rr, level: swept };
+}
+
+// SL wins if both are hit in one candle
+function settle(sig, bars) {
+  const d = sig.dir === "LONG" ? 1 : -1, risk = Math.abs(sig.entry - sig.sl);
+  const net = (exit) => ((exit - sig.entry) * d - sig.entry * CFG.cost) / risk;
+  for (const b of bars) {
+    if (b.t < sig.time) continue;
+    // A gap through the stop fills at the open, not at the stop
+    if (d === 1 ? b.l <= sig.sl : b.h >= sig.sl) return { r: net(d === 1 ? Math.min(b.o, sig.sl) : Math.max(b.o, sig.sl)), closed: b.end };
+    if (d === 1 ? b.h >= sig.tp : b.l <= sig.tp) return { r: net(sig.tp), closed: b.end };
+    if (b.end >= sig.time + CFG.maxHoldMs) return { r: net(b.c), closed: b.end };
+  }
+  return null;
+}
+
+function stats(rs) {
+  if (!rs.length) return "ابھی کوئی مکمل ٹریڈ نہیں۔";
+  const win = rs.filter((r) => r > 0), gain = win.reduce((a, b) => a + b, 0);
+  const total = rs.reduce((a, b) => a + b, 0), loss = gain - total;
+  return `ٹریڈز: ${rs.length} | جیت: ${(100 * win.length / rs.length).toFixed(1)}% | ` +
+    `اوسط: ${(total / rs.length).toFixed(2)}R | Profit factor: ${loss > 0 ? (gain / loss).toFixed(2) : "-"}` +
+    (rs.length < 100 ? "\n(100 سے کم ٹریڈز: ابھی بھروسہ نہ کریں)" : "");
+}
+
+// High impact USD events. Returns null if the calendar can't be read.
+async function newsEvents() {
+  try {
+    const j = await getJson("https://nfs.faireconomy.media/ff_calendar_thisweek.json");
+    return j.filter((e) => e.country === "USD" && e.impact === "High")
+      .map((e) => ({ title: e.title, t: Date.parse(e.date) }));
+  } catch (e) { console.log("calendar:", e.message); return null; }
+}
+const nearNews = (events, now) =>
+  events.find((e) => e.t - now < CFG.newsBeforeMs && now - e.t < CFG.newsAfterMs);
+
+
+const $=id=>document.getElementById(id);
+const say=t=>{$("status").textContent=t};
+const card=t=>{const d=document.createElement("div");d.className="card";d.textContent=t;$("out").appendChild(d)};
+const load=()=>{try{return JSON.parse(localStorage.getItem("signals"))||[]}catch(e){return[]}};
+const num=v=>v.toFixed(v>100?2:4);
+const show=s=>`${s.dir==="LONG"?"🟢":"🔴"} ${s.symbol} ${s.dir}\nEntry: ${num(s.entry)}\nStop Loss: ${num(s.sl)}\nTake Profit: ${num(s.tp)}\nNet R:R 1:${s.rr.toFixed(1)}\n${new Date(s.time).toLocaleString()}`;
+async function run(job){$("scan").disabled=$("test").disabled=true;$("out").textContent="";
+  try{await job()}catch(e){say("خرابی: "+e.message)}
+  $("scan").disabled=$("test").disabled=false;}
+
+async function scan(){
+  say("خبریں چیک ہو رہی ہیں...");
+  const signals=load(),news=await newsEvents(),event=news&&nearNews(news,Date.now());
+  const etf=await candles("IBIT","1d","1y").catch(()=>null);
+  const found=[];let failed=0;
+  for(const symbol of CFG.symbols){
+    say("دیکھ رہا ہوں: "+symbol);
+    try{
+      const bars=await candles(symbol,"1h","730d");
+      const open=signals.find(s=>s.symbol===symbol&&s.r===undefined);
+      if(open){const res=settle(open,bars);if(!res)continue;Object.assign(open,res);}
+      const x=bars[bars.length-1];
+      if(!x||Date.now()-x.end>2*36e5)continue;
+      if(!etf&&(symbol==="BTC-USD"||symbol==="ETH-USD"))continue;
+      // Also accept a setup from the last 4 candles if price is still near it
+      for(let back=0;back<4;back++){
+        const view=bars.slice(0,bars.length-back),y=view[view.length-1];
+        const sig=findSignal(symbol,view,toDaily(view).filter(d=>d.d<Math.floor(y.t/864e5)),etf);
+        if(!sig||signals.some(s=>s.symbol===symbol&&s.setup===sig.time))continue;
+        const d=sig.dir==="LONG"?1:-1,risk=Math.abs(sig.entry-sig.sl);
+        if(settle(sig,bars)||Math.abs(x.c-sig.entry)>0.3*risk)continue;
+        const rr=(Math.abs(sig.tp-x.c)-x.c*CFG.cost)/(Math.abs(x.c-sig.sl)+x.c*CFG.cost);
+        if(rr<CFG.minRR||(x.c-sig.sl)*d<=0)continue;
+        found.push({...sig,setup:sig.time,entry:x.c,rr,time:Date.now()});break;
+      }
+    }catch(e){failed++}
+  }
+  const day=t=>Math.floor(t/864e5);
+  const left=CFG.maxPerDay-signals.filter(s=>day(s.time)===day(Date.now())).length;
+  const fresh=!news||event?[]:found.sort((a,b)=>b.rr-a.rr).slice(0,Math.max(0,left));
+  signals.push(...fresh);localStorage.setItem("signals",JSON.stringify(signals));
+  say(failed===CFG.symbols.length?"ڈیٹا نہیں ملا۔ انٹرنیٹ چیک کریں۔":!news?"خبروں کا کیلنڈر نہیں ملا، اس لیے سگنل بند ہیں۔":event?"بڑی خبر قریب ہے ("+event.title+")، ابھی ٹریڈ نہ کریں۔":fresh.length?"نیا سگنل ملا۔ رسک 1% سے زیادہ نہیں۔":"ابھی کوئی اچھا سیٹ اپ نہیں۔ انتظار کریں۔");
+  if(failed&&failed<CFG.symbols.length)card(failed+" مارکیٹوں کا ڈیٹا نہیں ملا۔");
+  signals.filter(s=>s.r===undefined).forEach(s=>card("کھلا سگنل\n"+show(s)));
+  card("اب تک کا نتیجہ\n"+stats(signals.filter(s=>s.r!==undefined).map(s=>s.r)));
+}
+async function backtest() {
+  const etf = await candles("IBIT", "1d", "5y");
+  const all = [];
+  for (const symbol of CFG.symbols) {
+    say("ٹیسٹ: " + symbol + " (کچھ دیر لگے گی)"); await new Promise((r) => setTimeout(r, 50));
+    const bars = await candles(symbol, "1h", "730d"), days = toDaily(bars);
+    let k = 0;
+    for (let i = 200; i < bars.length; i++) {
+      while (k < days.length && days[k].d < dayOf(bars[i].t)) k++;
+      const sig = findSignal(symbol, bars.slice(i - 250 < 0 ? 0 : i - 250, i + 1), days.slice(0, k), etf);
+      if (!sig) continue;
+      const res = settle(sig, bars.slice(i + 1, i + 200));
+      if (res) all.push({ ...sig, ...res });
+    }
+  }
+  all.sort((a, b) => a.time - b.time || b.rr - a.rr);
+  const taken = [], busy = {}, perDay = {};
+  for (const s of all) {
+    const d = dayOf(s.time);
+    if (busy[s.symbol] > s.time || (perDay[d] || 0) >= CFG.maxPerDay) continue;
+    busy[s.symbol] = s.closed; perDay[d] = (perDay[d] || 0) + 1; taken.push(s);
+  }
+  const recent = Date.now() - 90 * DAY;
+  say("ٹیسٹ مکمل۔"); card(`Backtest (تقریباً 2 سال، نیوز فلٹر شامل نہیں)\n${stats(taken.map((s) => s.r))}\n\n` +
+    `آخری 3 ماہ:\n${stats(taken.filter((s) => s.time > recent).map((s) => s.r))}\n\n` +
+    CFG.symbols.map((x) => {
+      const r = taken.filter((s) => s.symbol === x).map((s) => s.r);
+      return `${x}: ${r.length} ٹریڈز، کل ${r.reduce((a, b) => a + b, 0).toFixed(1)}R`;
+    }).join("\n"));
+}
+
+
+</script></body></html>
