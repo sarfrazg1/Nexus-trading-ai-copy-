@@ -1,0 +1,12 @@
+plugins { id 'com.android.application' version '9.1.1' }
+android {
+    namespace 'com.nexus.lite'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.nexus.lite'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+}
